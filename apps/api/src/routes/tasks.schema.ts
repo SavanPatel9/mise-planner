@@ -9,6 +9,8 @@ import type {
 } from "@mise/shared";
 import { z } from "zod";
 
+import { idSchema } from "./id.schema.js";
+
 /** Mirrors `TaskStatus` in `@mise/shared`; kept as a literal array so `z.enum` can use it. */
 const TASK_STATUS_VALUES = [
   "TODO",
@@ -85,16 +87,8 @@ export const listTasksQuerySchema = z.strictObject({
   status: z.enum(TASK_STATUS_VALUES).optional(),
 });
 
-// Deliberately not `z.cuid()`: all a route needs before it queries is that the
-// value *could* be an id, so this checks charset and length only. That is
-// enough to keep a path-traversal- or injection-shaped `:id` from reaching the
-// database, while staying indifferent to which id format the schema generates
-// (cuid today; a later migration to cuid2 or uuid must not have to touch this).
-// The bound is generous for the same reason — 25 characters today.
-const taskIdSchema = z.string().regex(/^[a-z0-9-]{1,64}$/i);
-
 export const taskIdParamsSchema = z.strictObject({
-  id: taskIdSchema,
+  id: idSchema,
 });
 
 export type CreateTaskRequest = z.infer<typeof createTaskSchema>;

@@ -3,6 +3,17 @@
 // here would have to exist in `dist/` to survive the import.
 export type { AuthErrorFlag, MeResponse } from "./auth.js";
 export type {
+  ActiveSessionDto,
+  EndedSessionDto,
+  EndSessionInput,
+  ExtendSessionInput,
+  SessionSegmentDto,
+  SessionTaskDto,
+  StartSessionInput,
+  SwitchTaskInput,
+  TaskOutcome,
+} from "./session.js";
+export type {
   DetectTimezoneInput,
   Settings,
   TimezoneSource,
