@@ -16,6 +16,7 @@ import type {
   SessionSegmentDto,
   SessionTaskDto,
   StartSessionInput,
+  SwitchTaskInput,
 } from "@mise/shared";
 
 import { AppError } from "../errors.js";
@@ -200,6 +201,17 @@ type CreateSessionTasksArgs = {
   data: { sessionId: string; taskId: string }[];
 };
 
+/**
+ * "Is this task one of that session's?" — the membership probe `switchTask`
+ * runs. Only the answer is wanted, so the `select` is the key column alone: the
+ * task's own fields reach the response through the full read at the end, and a
+ * probe that selected them would be a second shape for the same question.
+ */
+type ProbeSessionTaskArgs = {
+  where: SessionChildScope & { taskId: string };
+  select: { taskId: true };
+};
+
 type FindOpenSegmentArgs = {
   where: SessionChildScope & { endedAt: null };
   select: SegmentSelect;
@@ -211,8 +223,23 @@ type CreateSegmentArgs = {
 };
 
 /**
+ * Closing one segment, addressed by its id *and* re-stating every condition the
+ * read that found it relied on: the session it belongs to, that session's user
+ * and that the segment — and the session — is still open. See `switchTask` for
+ * why the gates are repeated here rather than trusted from the read.
+ */
+type CloseSegmentArgs = {
+  where: SessionChildScope & {
+    id: string;
+    endedAt: null;
+    session: UserScope & { endedAt: null };
+  };
+  data: { endedAt: Date };
+};
+
+/**
  * The statements this module issues inside its transactions. Narrowed to those
- * seven so a transaction callback cannot reach for a client that is not the
+ * ten so a transaction callback cannot reach for a client that is not the
  * transactional one.
  */
 export interface SessionTransactionClient {
@@ -222,12 +249,16 @@ export interface SessionTransactionClient {
     updateMany: (args: UpdateSessionArgs) => Promise<{ count: number }>;
   };
   sessionTask: {
+    findFirst: (
+      args: ProbeSessionTaskArgs,
+    ) => Promise<{ taskId: string } | null>;
     findMany: (args: FindSessionTasksArgs) => Promise<SessionTaskRow[]>;
     createMany: (args: CreateSessionTasksArgs) => Promise<{ count: number }>;
   };
   sessionSegment: {
     findFirst: (args: FindOpenSegmentArgs) => Promise<SegmentRow | null>;
     create: (args: CreateSegmentArgs) => Promise<SegmentRow>;
+    updateMany: (args: CloseSegmentArgs) => Promise<{ count: number }>;
   };
   task: {
     findMany: (args: FindTasksArgs) => Promise<TaskRow[]>;
@@ -505,6 +536,102 @@ export async function extendSession(
       throw conflict();
     }
 
+    return readActiveSession(tx, userId, sessionId);
+  });
+}
+
+/**
+ * Moves a running session's clock onto another of its own tasks: the open
+ * segment is closed and the next one opened in one transaction, so no request
+ * can leave the session with two open segments or none. After it commits, an
+ * open session has exactly one open segment — the invariant every read here and
+ * every later report of time-per-task depends on.
+ *
+ * The three refusals in order, each the narrowest answer to what went wrong: a
+ * session id that is not this user's is a 404, a session that has already ended
+ * is a 409, and a task the session does not hold is a 400 — the task may well
+ * be this user's, it is simply not one of the ones this session is about, which
+ * makes it a client bug and not a missing row.
+ */
+export async function switchTask(
+  userId: string,
+  sessionId: string,
+  input: SwitchTaskInput,
+  client: SessionClient = prisma,
+): Promise<ActiveSessionDto> {
+  // One `Date` for both writes, as in `startSession`: the segment that closes
+  // and the one that opens take the same instant, so the pair is contiguous by
+  // construction — `previous.endedAt === next.startedAt` — rather than leaving
+  // a millisecond between them that no task can be charged for.
+  const now = new Date();
+
+  return client.$transaction(async (tx) => {
+    const session = await tx.session.findFirst({
+      where: { id: sessionId, userId },
+      select: SESSION_SELECT,
+    });
+    if (session === null) {
+      throw notFound();
+    }
+    if (session.endedAt !== null) {
+      throw conflict();
+    }
+
+    const member = await tx.sessionTask.findFirst({
+      where: { sessionId, taskId: input.taskId, session: { userId } },
+      select: { taskId: true },
+    });
+    if (member === null) {
+      throw badRequest("taskId", "Not one of this session's tasks");
+    }
+
+    const open = await tx.sessionSegment.findFirst({
+      where: { sessionId, endedAt: null, session: { userId } },
+      select: SEGMENT_SELECT,
+    });
+
+    // Already on that task: the session comes back as it stands and nothing is
+    // written. A second tap on the task the timer is already showing would
+    // otherwise close the open segment and open its replacement at the same
+    // instant, leaving a zero-length segment in the history per stray click.
+    if (open !== null && open.taskId === input.taskId) {
+      return readActiveSession(tx, userId, sessionId);
+    }
+
+    if (open !== null) {
+      // `endedAt: null` repeated in the `where`, and the session's own gate
+      // reached through the relation, for the reason `extendSession` gives
+      // above: the update re-evaluates its `where` against the rows as they
+      // stand now, so a segment closed — or a session ended — between the read
+      // and here matches nothing, and the lost race is a 409 rather than a
+      // second close or a switch inside a finished session.
+      const { count } = await tx.sessionSegment.updateMany({
+        where: {
+          id: open.id,
+          sessionId,
+          endedAt: null,
+          session: { userId, endedAt: null },
+        },
+        data: { endedAt: now },
+      });
+      if (count === 0) {
+        throw conflict();
+      }
+    }
+    // An open session with no open segment is the invariant already broken —
+    // nothing this module writes can produce it. There is then nothing to
+    // close, and opening the new segment anyway restores exactly-one-open,
+    // where refusing would strand the session with a running timer and no
+    // segment to attribute it to.
+
+    await tx.sessionSegment.create({
+      data: { sessionId, taskId: input.taskId, startedAt: now },
+      select: SEGMENT_SELECT,
+    });
+
+    // Re-read rather than assembled from the two writes, as `extendSession`
+    // does: the response is the stored session, including the tasks and the
+    // segment that is now open.
     return readActiveSession(tx, userId, sessionId);
   });
 }
