@@ -12,11 +12,15 @@
 import { prisma } from "@mise/db";
 import type {
   ActiveSessionDto,
+  EndedSessionDto,
+  EndSessionInput,
   ExtendSessionInput,
   SessionSegmentDto,
   SessionTaskDto,
   StartSessionInput,
   SwitchTaskInput,
+  TaskOutcome,
+  TaskStatus,
 } from "@mise/shared";
 
 import { AppError } from "../errors.js";
@@ -127,6 +131,18 @@ const SESSION_TASK_ORDER_BY: {
   taskId?: SortDirection;
 }[] = [{ createdAt: "asc" }, { taskId: "asc" }];
 
+/**
+ * The order a session's segments come back in: the chain as it was worked,
+ * oldest first. `id` is there only to make a re-read stable, the way `taskId`
+ * is above — an even split over a session shorter than one millisecond per
+ * task writes segments that share `startedAt` exactly, and `startedAt` alone
+ * would leave those to whatever order Postgres chose.
+ */
+const SEGMENT_ORDER_BY: {
+  startedAt?: SortDirection;
+  id?: SortDirection;
+}[] = [{ startedAt: "asc" }, { id: "asc" }];
+
 /** `userId` spelled as required, so no `where` in this module can omit it. */
 interface UserScope {
   userId: string;
@@ -181,9 +197,19 @@ type CreateSessionArgs = {
   select: SessionSelect;
 };
 
+/**
+ * A write to one open session, by the `[id, userId]` pair *and* the gate that
+ * it is still open — the one statement in this module that both `extendSession`
+ * and `endSession` lean on for their lost-race 409 (see `extendSession`).
+ *
+ * The `data` union is the two things that can be written through it: a new
+ * total length, or the end timestamp. Writing `plannedMin` back unchanged is
+ * also how `switchTask`'s self-heal path re-asserts the gate without changing
+ * anything.
+ */
 type UpdateSessionArgs = {
   where: SessionScope & { endedAt: null };
-  data: { plannedMin: number };
+  data: { plannedMin: number } | { endedAt: Date };
 };
 
 type FindTasksArgs = {
@@ -199,6 +225,19 @@ type FindSessionTasksArgs = {
 
 type CreateSessionTasksArgs = {
   data: { sessionId: string; taskId: string }[];
+};
+
+/**
+ * Recording how one of a session's tasks finished. `updateMany` and not
+ * `update` even though `@@id([sessionId, taskId])` is unique: the pair alone
+ * would not name the user, and the scope is what keeps the row reachable only
+ * through its own session. A `note` the request left out is written as `null`
+ * rather than skipped — ending a session says what it says about every task
+ * in it, including that there is no note this time.
+ */
+type UpdateSessionTaskArgs = {
+  where: SessionChildScope & { taskId: string };
+  data: { outcome: TaskOutcome; note: string | null };
 };
 
 /**
@@ -222,25 +261,116 @@ type CreateSegmentArgs = {
   select: SegmentSelect;
 };
 
+/** Every segment of one session, open or closed — what an ended session reports. */
+type FindSegmentsArgs = {
+  where: SessionChildScope;
+  orderBy: typeof SEGMENT_ORDER_BY;
+  select: SegmentSelect;
+};
+
 /**
- * Closing one segment, addressed by its id *and* re-stating every condition the
- * read that found it relied on: the session it belongs to, that session's user
- * and that the segment — and the session — is still open. See `switchTask` for
- * why the gates are repeated here rather than trusted from the read.
+ * Dropping one segment, scoped like every child write here: its id, its
+ * session, and that session's user. Only `endSession`'s even split issues it,
+ * and only for the single segment it is about to replace with the split.
+ *
+ * `endedAt: null` is a gate and not a description: the segment the split
+ * replaces is the open one by construction, so the delete re-asserts that at
+ * write time the way the close beside it does, and `count === 0` is the lost
+ * race rather than a no-op.
+ */
+type DeleteSegmentArgs = {
+  where: SessionChildScope & { id: string; endedAt: null };
+};
+
+/**
+ * The segments an even split writes. Closed on arrival — `endedAt` is part of
+ * the row, not a later update — because the split is computed in one go from a
+ * session that has already ended.
+ */
+type CreateSegmentsArgs = {
+  data: {
+    sessionId: string;
+    taskId: string;
+    startedAt: Date;
+    endedAt: Date;
+  }[];
+};
+
+/**
+ * `switchTask`'s close: one segment, addressed by its id *and* re-stating every
+ * condition the read that found it relied on — the session it belongs to, that
+ * session's user, and that both the segment and the session are still open. See
+ * `switchTask` for why the gates are repeated here rather than trusted from the
+ * read.
+ */
+type CloseSegmentWhere = SessionChildScope & {
+  id: string;
+  endedAt: null;
+  session: UserScope & { endedAt: null };
+};
+
+/**
+ * `endSession`'s close: *every* open segment of the session at once. Three
+ * things it does not share with the single close above:
+ *
+ * - No `id`. One open segment is the invariant, not a guarantee: two switches
+ *   racing through their self-heal path can each open one, and an end that
+ *   closed only the first would commit a finished session with a running
+ *   clock.
+ * - No `session: { endedAt: null }`. `endSession` stamps the session before it
+ *   touches a segment, so inside that transaction the session is already ended
+ *   and the relation gate would match nothing. The stamp is what the gate was
+ *   for, and it is gated itself.
+ * - `startedAt: { lte: … }`, which the single close has no need of: a segment
+ *   that began *after* the instant this end is closing at would come out with a
+ *   negative length (a switch whose clock ran ahead, committing in the window
+ *   between the stamp and the segment read). It is left open instead, and the
+ *   invariant check at the end of `endSession` turns it into a 409 — a refused
+ *   end the client can retry, rather than a committed lie about where the time
+ *   went.
+ */
+type CloseOpenSegmentsWhere = SessionChildScope & {
+  endedAt: null;
+  startedAt: { lte: Date };
+};
+
+/**
+ * The two closes share a method, so they share an argument type, and the choice
+ * between them lives in the `where` — the same reason `FindSessionArgs` puts its
+ * union there rather than in a second signature. It is a union and not a merged
+ * shape with optional keys so that each call site still has to satisfy one of
+ * them whole: a single close that dropped its session gate is short of
+ * `CloseSegmentWhere`, and short of `CloseOpenSegmentsWhere`'s `startedAt` too,
+ * so it fails to compile rather than quietly closing an ungated segment.
  */
 type CloseSegmentArgs = {
-  where: SessionChildScope & {
-    id: string;
-    endedAt: null;
-    session: UserScope & { endedAt: null };
-  };
+  where: CloseSegmentWhere | CloseOpenSegmentsWhere;
   data: { endedAt: Date };
 };
 
 /**
+ * Settling the status of the tasks an ended session reported on — the only
+ * `Task` write this module makes, and the only statement in it that is not
+ * about a session row. Grouped (`id: { in: … }`) rather than one update per
+ * task, since every id in a group takes the same status; `userId` is in the
+ * `where` beside the ids, so a task that is somehow not this user's is not
+ * written even though it reached here through their own session.
+ */
+type UpdateTaskStatusArgs = {
+  where: UserScope & { id: { in: string[] } };
+  data: { status: TaskStatus };
+};
+
+/**
  * The statements this module issues inside its transactions. Narrowed to those
- * ten so a transaction callback cannot reach for a client that is not the
+ * fifteen so a transaction callback cannot reach for a client that is not the
  * transactional one.
+ *
+ * `sessionSegment.updateMany` carries both closes, which is why its `where` is
+ * a union — see `CloseSegmentArgs`. The union has to sit inside the argument
+ * type rather than being two argument types on the method: a generic Prisma
+ * method is not assignable to one whose parameter is a union of object types,
+ * the same inference limit the note above describes.
  */
 export interface SessionTransactionClient {
   session: {
@@ -254,14 +384,19 @@ export interface SessionTransactionClient {
     ) => Promise<{ taskId: string } | null>;
     findMany: (args: FindSessionTasksArgs) => Promise<SessionTaskRow[]>;
     createMany: (args: CreateSessionTasksArgs) => Promise<{ count: number }>;
+    updateMany: (args: UpdateSessionTaskArgs) => Promise<{ count: number }>;
   };
   sessionSegment: {
     findFirst: (args: FindOpenSegmentArgs) => Promise<SegmentRow | null>;
+    findMany: (args: FindSegmentsArgs) => Promise<SegmentRow[]>;
     create: (args: CreateSegmentArgs) => Promise<SegmentRow>;
+    createMany: (args: CreateSegmentsArgs) => Promise<{ count: number }>;
     updateMany: (args: CloseSegmentArgs) => Promise<{ count: number }>;
+    deleteMany: (args: DeleteSegmentArgs) => Promise<{ count: number }>;
   };
   task: {
     findMany: (args: FindTasksArgs) => Promise<TaskRow[]>;
+    updateMany: (args: UpdateTaskStatusArgs) => Promise<{ count: number }>;
   };
 }
 
@@ -383,6 +518,70 @@ async function readActiveSession(
     session,
     taskRows.map((row) => toSessionTaskDto(row.task, row)),
     openSegment,
+  );
+}
+
+function toEndedSessionDto(
+  session: SessionRow,
+  endedAt: Date,
+  tasks: SessionTaskDto[],
+  segments: SegmentRow[],
+): EndedSessionDto {
+  return {
+    id: session.id,
+    plannedMin: session.plannedMin,
+    startedAt: session.startedAt.toISOString(),
+    endedAt: endedAt.toISOString(),
+    tasks,
+    segments: segments.map(toSegmentDto),
+  };
+}
+
+/**
+ * The ended counterpart of `readActiveSession`: the same three statements in
+ * the caller's transaction, except the segment read is the whole chain rather
+ * than the one that is open, because that is what `EndedSessionDto` carries and
+ * what the end-of-day summary reads time per task off.
+ *
+ * A session whose `endedAt` is still null is a 409 for the same reason an
+ * extend on a finished one is: the request does not fit the state it arrived
+ * in. Unreachable from `endSession`, which stamps the session before it reads
+ * it back — but `endedAt` is what makes this DTO the ended one, so it is
+ * checked rather than asserted.
+ */
+async function readEndedSession(
+  tx: SessionTransactionClient,
+  userId: string,
+  sessionId: string,
+): Promise<EndedSessionDto> {
+  const session = await tx.session.findFirst({
+    where: { id: sessionId, userId },
+    select: SESSION_SELECT,
+  });
+  if (session === null) {
+    throw notFound();
+  }
+  if (session.endedAt === null) {
+    throw conflict();
+  }
+
+  const taskRows = await tx.sessionTask.findMany({
+    where: { sessionId, session: { userId } },
+    orderBy: SESSION_TASK_ORDER_BY,
+    select: SESSION_TASK_SELECT,
+  });
+
+  const segments = await tx.sessionSegment.findMany({
+    where: { sessionId, session: { userId } },
+    orderBy: SEGMENT_ORDER_BY,
+    select: SEGMENT_SELECT,
+  });
+
+  return toEndedSessionDto(
+    session,
+    session.endedAt,
+    taskRows.map((row) => toSessionTaskDto(row.task, row)),
+    segments,
   );
 }
 
@@ -617,12 +816,32 @@ export async function switchTask(
       if (count === 0) {
         throw conflict();
       }
+    } else {
+      // An open session with no open segment is the invariant already broken —
+      // nothing this module writes can produce it. There is then nothing to
+      // close, and opening the new segment anyway restores exactly-one-open,
+      // where refusing would strand the session with a running timer and no
+      // segment to attribute it to.
+      //
+      // The close above carries the session's `endedAt: null` gate through the
+      // relation; this path has no close, so it re-asserts the same gate on its
+      // own with a write that changes nothing — `plannedMin` set to the value
+      // just read. Without it, an `endSession` committing between the read at
+      // the top of this transaction and the `create` below would leave the
+      // finished session with a segment that never closes, since the end has
+      // already walked past the segments. The no-op update makes the lost race
+      // a 409: `updateMany` re-evaluates its `where` against the row as it
+      // stands, so a session no longer open matches nothing — and it is the row
+      // `endSession` writes first, so the two contend on it rather than on a
+      // segment this path has none of.
+      const { count } = await tx.session.updateMany({
+        where: { id: sessionId, userId, endedAt: null },
+        data: { plannedMin: session.plannedMin },
+      });
+      if (count === 0) {
+        throw conflict();
+      }
     }
-    // An open session with no open segment is the invariant already broken —
-    // nothing this module writes can produce it. There is then nothing to
-    // close, and opening the new segment anyway restores exactly-one-open,
-    // where refusing would strand the session with a running timer and no
-    // segment to attribute it to.
 
     await tx.sessionSegment.create({
       data: { sessionId, taskId: input.taskId, startedAt: now },
@@ -633,5 +852,273 @@ export async function switchTask(
     // does: the response is the stored session, including the tasks and the
     // segment that is now open.
     return readActiveSession(tx, userId, sessionId);
+  });
+}
+
+/**
+ * One closed segment per task, dividing the session's whole length equally
+ * between them in the order the tasks come back in. What `endSession` writes
+ * for a session that was never switched, where the single segment on the first
+ * task is the only record of time and crediting all of it to that task would
+ * be plainly wrong.
+ *
+ * The chain is contiguous by construction — each segment starts exactly where
+ * the previous one ended — and the last one ends at the session's end rather
+ * than at its own share, so the remainder of the integer division lands there
+ * and the segments sum to exactly the session's length instead of losing up to
+ * `n - 1` milliseconds to rounding.
+ */
+function evenSplitSegments(
+  sessionId: string,
+  taskIds: string[],
+  startedAt: Date,
+  endedAt: Date,
+): CreateSegmentsArgs["data"] {
+  const start = startedAt.getTime();
+  const elapsed = endedAt.getTime() - start;
+  // Zero when the session ended in the millisecond it started, which writes `n`
+  // zero-length segments all sitting at `startedAt`: no time was spent, and the
+  // summary still gets the row per task it reads from. `> 0` rather than `!== 0`
+  // only so a negative `elapsed` cannot produce a negative base — `endSession`
+  // floors `endedAt` at `startedAt` before calling, so it does not arise here.
+  const base = elapsed > 0 ? Math.floor(elapsed / taskIds.length) : 0;
+  const last = taskIds.length - 1;
+
+  return taskIds.map((taskId, index) => ({
+    sessionId,
+    taskId,
+    startedAt: new Date(start + index * base),
+    endedAt: index === last ? endedAt : new Date(start + (index + 1) * base),
+  }));
+}
+
+/**
+ * Ends a running session: stamps `endedAt`, closes the time it was counting,
+ * records how each of its tasks finished, and settles those tasks' statuses.
+ * One transaction, so a refused end writes nothing and the session is still
+ * running afterwards.
+ *
+ * The order of the statements in it is the design, not a preference:
+ *
+ * 1. The session is read for the two refusals only this module can make — a
+ *    session id that is not this user's is a 404, one that has already ended is
+ *    a 409.
+ * 2. Its tasks are read, and the request's `taskId`s compared against them as
+ *    *sets*: an end says how every task in the session finished, so a missing
+ *    id and an extra one are both 400s, raised before the first write. (Which
+ *    it is, is not spelled out in the message — the client's own session read
+ *    is what tells it.) A duplicate cannot reach here; `endSessionSchema`
+ *    refuses that at the boundary.
+ * 3. The `endedAt` stamp, as an `updateMany` gated on `endedAt: null` — the
+ *    lost-race 409 `extendSession` describes. It comes *before* every segment
+ *    statement on purpose: it is the write a concurrent `switchTask` contends
+ *    on (see the self-heal path there), so once it has succeeded a switch can
+ *    only be blocked on a row this transaction has taken or refused outright.
+ * 4. The segments. A session that was switched at least once already has the
+ *    chain it earned, and all it needs is its open segments closed. A session
+ *    that was never switched has one open segment on its first task, which for
+ *    a multi-task session is not an answer — so that lone segment is replaced
+ *    by an even split across the tasks (`evenSplitSegments`).
+ * 5. The invariant check: *no* open segment may survive this transaction. The
+ *    per-statement gates above are cheap fast-fails and none of them can tell
+ *    "nothing was open" from "what was open is no longer the row I read", so
+ *    the question is asked once more, directly, before anything is returned.
+ *    An ended session with a running clock is the one state this module must
+ *    never commit, whatever the interleaving.
+ * 6. The outcomes, then the task statuses, grouped by the status they take.
+ *
+ * `PARTIAL` moving a task to `IN_PROGRESS` is the product call: a task that was
+ * worked on but not finished is, by definition, in progress. `NOT_STARTED`
+ * leaves the task row alone — the session says nothing about it that its own
+ * status does not already say — and `DONE` is the only one that completes a
+ * task anywhere in this app.
+ */
+export async function endSession(
+  userId: string,
+  sessionId: string,
+  input: EndSessionInput,
+  client: SessionClient = prisma,
+): Promise<EndedSessionDto> {
+  // One `Date` for the session's `endedAt` and for every segment written below,
+  // as in `startSession` and `switchTask`: the session ends at the same instant
+  // its last segment does, by construction rather than by two clock reads that
+  // can differ by a millisecond. Reassigned exactly once, below, and only
+  // before the first write.
+  let now = new Date();
+
+  return client.$transaction(async (tx) => {
+    const session = await tx.session.findFirst({
+      where: { id: sessionId, userId },
+      select: SESSION_SELECT,
+    });
+    if (session === null) {
+      throw notFound();
+    }
+    if (session.endedAt !== null) {
+      throw conflict();
+    }
+
+    // A clock that has stepped backwards since the session started would end it
+    // before it began: a negative session length, and — since
+    // `evenSplitSegments` divides `endedAt - startedAt` — segments that end
+    // before they begin. A clock running behind rows written earlier must not
+    // invert them, so the end is floored at the session's own start. Once,
+    // here, ahead of every write, so all of them still share one instant.
+    //
+    // A segment that *started* after this instant is the other half of the same
+    // problem and cannot be fixed by moving `now`: the row is already written
+    // and is not this transaction's to re-time. The close below refuses to
+    // touch it (`startedAt: { lte: now }`) and the invariant check at the
+    // bottom turns its survival into a 409.
+    now = new Date(Math.max(now.getTime(), session.startedAt.getTime()));
+
+    const taskRows = await tx.sessionTask.findMany({
+      where: { sessionId, session: { userId } },
+      orderBy: SESSION_TASK_ORDER_BY,
+      select: SESSION_TASK_SELECT,
+    });
+
+    const held = new Set(taskRows.map((row) => row.taskId));
+    const reported = new Set(input.tasks.map((task) => task.taskId));
+    if (
+      reported.size !== held.size ||
+      input.tasks.some((task) => !held.has(task.taskId))
+    ) {
+      throw badRequest(
+        "tasks",
+        "Report an outcome for each of this session's tasks, and no others",
+      );
+    }
+
+    const { count } = await tx.session.updateMany({
+      where: { id: sessionId, userId, endedAt: null },
+      data: { endedAt: now },
+    });
+    if (count === 0) {
+      throw conflict();
+    }
+
+    const segments = await tx.sessionSegment.findMany({
+      where: { sessionId, session: { userId } },
+      orderBy: SEGMENT_ORDER_BY,
+      select: SEGMENT_SELECT,
+    });
+
+    const [only] = segments;
+    if (
+      segments.length === 1 &&
+      taskRows.length > 1 &&
+      only !== undefined &&
+      // The lone segment has to be the *open* one. A single closed segment is
+      // not an unswitched session, it is history — a session whose clock was
+      // already stopped — and feeding it to the split would delete a real
+      // measurement, or, once the delete's gate refuses, strand the session in
+      // a 409 it could never be ended out of. It falls through to the close
+      // below instead, which finds nothing open and lets the end succeed with
+      // that segment untouched.
+      only.endedAt === null
+    ) {
+      // Never switched, more than one task: the lone segment holds the whole
+      // session on the task it opened on. It goes, and the split replaces it —
+      // rather than being kept as the first share — so the chain is written in
+      // one shape by one statement, with no segment carrying both a real
+      // `startedAt` and a share-sized end.
+      //
+      // Gated on the segment's own `endedAt: null`, like the close in the other
+      // branch and for the same reason: a `switchTask` committing between the
+      // read above and here has closed this segment and opened its replacement,
+      // which the split knows nothing about — deleting the old one regardless
+      // would leave that replacement open on a session that has ended. The
+      // gate makes it a 409 instead, and the client's retry ends a session
+      // whose segments are real.
+      const dropped = await tx.sessionSegment.deleteMany({
+        where: { id: only.id, sessionId, endedAt: null, session: { userId } },
+      });
+      if (dropped.count === 0) {
+        throw conflict();
+      }
+
+      await tx.sessionSegment.createMany({
+        data: evenSplitSegments(
+          sessionId,
+          taskRows.map((row) => row.taskId),
+          session.startedAt,
+          now,
+        ),
+      });
+    } else {
+      // Either a single-task session, whose one segment *is* the right answer,
+      // or a switched one, whose closed segments are real measurements and are
+      // left exactly as they are. What is open gets closed at the instant the
+      // session ended; see `CloseOpenSegmentsWhere` for why the `where` names no
+      // id, carries no gate on the session, and skips anything that began after
+      // that instant.
+      //
+      // The count is not checked, unlike every other gated write here: zero is
+      // the ordinary answer for a session whose chain was already closed, and
+      // this statement cannot tell that apart from a lost race. The invariant
+      // check below is what does.
+      await tx.sessionSegment.updateMany({
+        where: {
+          sessionId,
+          endedAt: null,
+          startedAt: { lte: now },
+          session: { userId },
+        },
+        data: { endedAt: now },
+      });
+    }
+
+    // Every segment write for this session is now done, and the one state this
+    // module may not commit is an ended session with a segment still running:
+    // every later report of time per task reads the chain as finished. The
+    // per-statement gates above are fast-fails, not a proof — a switch that
+    // committed inside this transaction's window can leave behind a segment
+    // none of them was addressed to. So the question is asked once more, of
+    // the rows as they now stand, and anything still open rolls the whole end
+    // back into a 409 the client can retry.
+    //
+    // `findFirst` rather than a `findMany` or a count: the question is whether
+    // *any* survives, and the shape for exactly that probe already exists.
+    const stillOpen = await tx.sessionSegment.findFirst({
+      where: { sessionId, endedAt: null, session: { userId } },
+      select: SEGMENT_SELECT,
+    });
+    if (stillOpen !== null) {
+      throw conflict();
+    }
+
+    for (const task of input.tasks) {
+      await tx.sessionTask.updateMany({
+        where: { sessionId, taskId: task.taskId, session: { userId } },
+        data: { outcome: task.outcome, note: task.note ?? null },
+      });
+    }
+
+    const byOutcome = (outcome: TaskOutcome): string[] =>
+      input.tasks
+        .filter((task) => task.outcome === outcome)
+        .map((task) => task.taskId);
+
+    const done = byOutcome("DONE");
+    if (done.length > 0) {
+      await tx.task.updateMany({
+        where: { id: { in: done }, userId },
+        data: { status: "DONE" },
+      });
+    }
+
+    const partial = byOutcome("PARTIAL");
+    if (partial.length > 0) {
+      await tx.task.updateMany({
+        where: { id: { in: partial }, userId },
+        data: { status: "IN_PROGRESS" },
+      });
+    }
+
+    // Re-read rather than assembled from the writes above, as the other three
+    // do: the response is the stored session — the final segment chain and the
+    // outcomes as they were written, not as they were requested.
+    return readEndedSession(tx, userId, sessionId);
   });
 }

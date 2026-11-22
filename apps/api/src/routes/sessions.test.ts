@@ -30,10 +30,15 @@ const db = vi.hoisted(() => ({
   sessionTaskFindFirst: vi.fn(),
   sessionTaskFindMany: vi.fn(),
   sessionTaskCreateMany: vi.fn(),
+  sessionTaskUpdateMany: vi.fn(),
   sessionSegmentFindFirst: vi.fn(),
+  sessionSegmentFindMany: vi.fn(),
   sessionSegmentCreate: vi.fn(),
+  sessionSegmentCreateMany: vi.fn(),
   sessionSegmentUpdateMany: vi.fn(),
+  sessionSegmentDeleteMany: vi.fn(),
   taskFindMany: vi.fn(),
+  taskUpdateMany: vi.fn(),
 
   txSessionFindFirst: vi.fn(),
   txSessionCreate: vi.fn(),
@@ -41,16 +46,21 @@ const db = vi.hoisted(() => ({
   txSessionTaskFindFirst: vi.fn(),
   txSessionTaskFindMany: vi.fn(),
   txSessionTaskCreateMany: vi.fn(),
+  txSessionTaskUpdateMany: vi.fn(),
   txSessionSegmentFindFirst: vi.fn(),
+  txSessionSegmentFindMany: vi.fn(),
   txSessionSegmentCreate: vi.fn(),
+  txSessionSegmentCreateMany: vi.fn(),
   txSessionSegmentUpdateMany: vi.fn(),
+  txSessionSegmentDeleteMany: vi.fn(),
   txTaskFindMany: vi.fn(),
+  txTaskUpdateMany: vi.fn(),
 }));
 
 vi.mock("@mise/db", () => ({
   prisma: {
     user: { findUnique: db.findUnique, updateMany: db.userUpdateMany },
-    task: { findMany: db.taskFindMany },
+    task: { findMany: db.taskFindMany, updateMany: db.taskUpdateMany },
     session: {
       findFirst: db.sessionFindFirst,
       create: db.sessionCreate,
@@ -60,11 +70,15 @@ vi.mock("@mise/db", () => ({
       findFirst: db.sessionTaskFindFirst,
       findMany: db.sessionTaskFindMany,
       createMany: db.sessionTaskCreateMany,
+      updateMany: db.sessionTaskUpdateMany,
     },
     sessionSegment: {
       findFirst: db.sessionSegmentFindFirst,
+      findMany: db.sessionSegmentFindMany,
       create: db.sessionSegmentCreate,
+      createMany: db.sessionSegmentCreateMany,
       updateMany: db.sessionSegmentUpdateMany,
+      deleteMany: db.sessionSegmentDeleteMany,
     },
     $transaction: db.transaction,
   },
@@ -72,6 +86,9 @@ vi.mock("@mise/db", () => ({
 
 import type {
   ActiveSessionDto,
+  EndedSessionDto,
+  EndSessionInput,
+  SessionSegmentDto,
   SessionTaskDto,
   TaskOutcome,
   TaskPriority,
@@ -98,6 +115,17 @@ const SEGMENT_ID = "segment-cuid-m4t2";
 /** The ids the segment store hands out, in order, to the segments a switch opens. */
 const SECOND_SEGMENT_ID = "segment-cuid-m4t2-2";
 const THIRD_SEGMENT_ID = "segment-cuid-m4t2-3";
+/**
+ * The ids the segment store hands out to the rows an even split writes, in the
+ * order they are written. Ascending, so the `id` tiebreak of `SEGMENT_ORDER_BY`
+ * agrees with the order they were created in — which is the only thing that
+ * orders a split whose shares are shorter than a millisecond.
+ */
+const SPLIT_SEGMENT_IDS = [
+  "segment-cuid-m4t4-split-1",
+  "segment-cuid-m4t4-split-2",
+  "segment-cuid-m4t4-split-3",
+];
 
 const TASK_A = "task-cuid-m4t2-a";
 const TASK_B = "task-cuid-m4t2-b";
@@ -127,6 +155,31 @@ const SWITCHED_ISO = "2026-11-16T14:10:00.000Z";
 const SWITCHED_AT = new Date(SWITCHED_ISO);
 const SWITCHED_AGAIN_ISO = "2026-11-16T14:25:00.000Z";
 const SWITCHED_AGAIN_AT = new Date(SWITCHED_AGAIN_ISO);
+
+/**
+ * The instant the end tests stamp — fifty minutes and *one millisecond* after
+ * the session started. The odd millisecond is the point: 3_000_001 ms divides
+ * evenly by neither two nor three, so an even split has a rounding remainder
+ * that has to land somewhere, and a test can say where.
+ */
+const END_ISO = "2026-11-16T14:50:00.001Z";
+const END_AT = new Date(END_ISO);
+const END_ELAPSED_MS = END_AT.getTime() - STARTED_AT.getTime();
+
+/**
+ * An instant *after* the one an end stamps, for the open segment a switch whose
+ * clock ran ahead leaves behind: closing it at `END_AT` would give it a
+ * negative length, so the end refuses to touch it.
+ */
+const AHEAD_OF_END_AT = new Date("2026-11-16T15:10:00.000Z");
+
+/** A clock that has stepped back behind the session's own start. */
+const BEFORE_STARTED_AT = new Date("2026-11-16T13:50:00.000Z");
+
+/** The notes the end tests send; the second arrives padded, to be trimmed. */
+const NOTE_A = "Only got through the paring knives";
+const UNTRIMMED_NOTE_B = "  Shallots done, chives to go  ";
+const TRIMMED_NOTE_B = "Shallots done, chives to go";
 
 const PLANNED_MIN = 50;
 const EXTENDED_MIN = 75;
@@ -247,18 +300,35 @@ function sessionTaskDto(id: string): SessionTaskDto {
   };
 }
 
+/**
+ * The same task once its session has ended: the running shape with the outcome
+ * and the note the end recorded on it.
+ */
+function recordedSessionTaskDto(
+  id: string,
+  outcome: TaskOutcome,
+  note: string | null = null,
+): SessionTaskDto {
+  return { ...sessionTaskDto(id), outcome, note };
+}
+
 /** Which statement ran on which transaction client, with its arguments. */
 type TxMethod =
   | "task.findMany"
+  | "task.updateMany"
   | "session.findFirst"
   | "session.create"
   | "session.updateMany"
   | "sessionTask.findFirst"
   | "sessionTask.findMany"
   | "sessionTask.createMany"
+  | "sessionTask.updateMany"
   | "sessionSegment.findFirst"
+  | "sessionSegment.findMany"
   | "sessionSegment.create"
-  | "sessionSegment.updateMany";
+  | "sessionSegment.createMany"
+  | "sessionSegment.updateMany"
+  | "sessionSegment.deleteMany";
 
 /**
  * The `where`/`data` of a recorded statement. Kept alongside the client it ran
@@ -279,7 +349,7 @@ interface TxCall {
 
 const txCalls: TxCall[] = [];
 
-/** The transaction client both callers see: the service's ten statements
+/** The transaction client both callers see: the service's fifteen statements
  * plus the rollover's two on the user row. */
 type TxDouble = SessionTransactionClient & {
   user: {
@@ -336,19 +406,39 @@ function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
         record("sessionTask.createMany", args);
         return db.txSessionTaskCreateMany(args) as Promise<{ count: number }>;
       },
+      updateMany: (args) => {
+        record("sessionTask.updateMany", args);
+        return db.txSessionTaskUpdateMany(args) as Promise<{ count: number }>;
+      },
     },
     sessionSegment: {
       findFirst: (args) => {
         record("sessionSegment.findFirst", args);
         return db.txSessionSegmentFindFirst(args) as Promise<SegmentRow | null>;
       },
+      findMany: (args) => {
+        record("sessionSegment.findMany", args);
+        return db.txSessionSegmentFindMany(args) as Promise<SegmentRow[]>;
+      },
       create: (args) => {
         record("sessionSegment.create", args);
         return db.txSessionSegmentCreate(args) as Promise<SegmentRow>;
       },
+      createMany: (args) => {
+        record("sessionSegment.createMany", args);
+        return db.txSessionSegmentCreateMany(args) as Promise<{
+          count: number;
+        }>;
+      },
       updateMany: (args) => {
         record("sessionSegment.updateMany", args);
         return db.txSessionSegmentUpdateMany(args) as Promise<{
+          count: number;
+        }>;
+      },
+      deleteMany: (args) => {
+        record("sessionSegment.deleteMany", args);
+        return db.txSessionSegmentDeleteMany(args) as Promise<{
           count: number;
         }>;
       },
@@ -357,6 +447,10 @@ function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
       findMany: (args) => {
         record("task.findMany", args);
         return db.txTaskFindMany(args) as Promise<TaskRow[]>;
+      },
+      updateMany: (args) => {
+        record("task.updateMany", args);
+        return db.txTaskUpdateMany(args) as Promise<{ count: number }>;
       },
     },
   };
@@ -374,25 +468,35 @@ function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
 function sessionSpies(): Mock[] {
   return [
     db.taskFindMany,
+    db.taskUpdateMany,
     db.sessionFindFirst,
     db.sessionCreate,
     db.sessionUpdateMany,
     db.sessionTaskFindFirst,
     db.sessionTaskFindMany,
     db.sessionTaskCreateMany,
+    db.sessionTaskUpdateMany,
     db.sessionSegmentFindFirst,
+    db.sessionSegmentFindMany,
     db.sessionSegmentCreate,
+    db.sessionSegmentCreateMany,
     db.sessionSegmentUpdateMany,
+    db.sessionSegmentDeleteMany,
     db.txTaskFindMany,
+    db.txTaskUpdateMany,
     db.txSessionFindFirst,
     db.txSessionCreate,
     db.txSessionUpdateMany,
     db.txSessionTaskFindFirst,
     db.txSessionTaskFindMany,
     db.txSessionTaskCreateMany,
+    db.txSessionTaskUpdateMany,
     db.txSessionSegmentFindFirst,
+    db.txSessionSegmentFindMany,
     db.txSessionSegmentCreate,
+    db.txSessionSegmentCreateMany,
     db.txSessionSegmentUpdateMany,
+    db.txSessionSegmentDeleteMany,
   ];
 }
 
@@ -408,13 +512,21 @@ function writeSpies(): Mock[] {
     db.sessionCreate,
     db.sessionUpdateMany,
     db.sessionTaskCreateMany,
+    db.sessionTaskUpdateMany,
     db.sessionSegmentCreate,
+    db.sessionSegmentCreateMany,
     db.sessionSegmentUpdateMany,
+    db.sessionSegmentDeleteMany,
+    db.taskUpdateMany,
     db.txSessionCreate,
     db.txSessionUpdateMany,
     db.txSessionTaskCreateMany,
+    db.txSessionTaskUpdateMany,
     db.txSessionSegmentCreate,
+    db.txSessionSegmentCreateMany,
     db.txSessionSegmentUpdateMany,
+    db.txSessionSegmentDeleteMany,
+    db.txTaskUpdateMany,
   ];
 }
 
@@ -429,15 +541,20 @@ function expectNoWrite(): void {
 function expectNothingOutsideTransaction(): void {
   for (const spy of [
     db.taskFindMany,
+    db.taskUpdateMany,
     db.sessionFindFirst,
     db.sessionCreate,
     db.sessionUpdateMany,
     db.sessionTaskFindFirst,
     db.sessionTaskFindMany,
     db.sessionTaskCreateMany,
+    db.sessionTaskUpdateMany,
     db.sessionSegmentFindFirst,
+    db.sessionSegmentFindMany,
     db.sessionSegmentCreate,
+    db.sessionSegmentCreateMany,
     db.sessionSegmentUpdateMany,
+    db.sessionSegmentDeleteMany,
   ]) {
     expect(spy).not.toHaveBeenCalled();
   }
@@ -460,20 +577,38 @@ function expectScopedToUser(call: TxCall, sessionId: string): void {
     case "session.updateMany":
       expect(where?.userId, call.method).toBe(USER_ID);
       break;
+    // The end's status write is the one statement here that touches a `Task`
+    // row, and the ids it names came out of a session — so `userId` rides in
+    // the `where` beside them rather than being trusted from the path.
+    case "task.updateMany":
+      expect(where?.userId, call.method).toBe(USER_ID);
+      expect((where?.id as { in?: unknown }).in, call.method).toEqual(
+        expect.any(Array),
+      );
+      break;
     case "session.create":
       expect((data as { userId?: unknown }).userId, call.method).toBe(USER_ID);
       break;
     // The switch's membership probe and its close are scoped the same way, and
     // the close is a *write* reached through the relation — which is the whole
-    // reason it is an `updateMany` and not an `update` on a segment id.
+    // reason it is an `updateMany` and not an `update` on a segment id. The
+    // end's three child writes (the outcome, the close, the split's delete) are
+    // reached the same way and for the same reason.
     case "sessionTask.findFirst":
     case "sessionTask.findMany":
+    case "sessionTask.updateMany":
     case "sessionSegment.findFirst":
+    case "sessionSegment.findMany":
     case "sessionSegment.updateMany":
+    case "sessionSegment.deleteMany":
       expect(relation?.userId, call.method).toBe(USER_ID);
       expect(where?.sessionId, call.method).toBe(sessionId);
       break;
+    // Neither `createMany` has a `where` to scope: the rows themselves name the
+    // session they belong to, which is the session the caller was already
+    // allowed to read.
     case "sessionTask.createMany":
+    case "sessionSegment.createMany":
       for (const entry of data as { sessionId: string }[]) {
         expect(entry.sessionId, call.method).toBe(sessionId);
       }
@@ -503,6 +638,261 @@ function nthArg<T>(spy: Mock, index: number): T {
   expect(spy.mock.calls.length).toBeGreaterThan(index);
 
   return spy.mock.calls[index]?.[0] as T;
+}
+
+/*
+ * The three stores below are what the end tests are armed with, and they are
+ * stateful on purpose — the same reason `armSegments` in the switch block is.
+ * An end reads back everything it reports *after* writing it, so a store that
+ * answers from rows the service actually wrote is the difference between
+ * asserting the response and asserting the arming: a service that stamped the
+ * wrong instant, wrote the wrong outcome or dropped the wrong segment shows up
+ * in the body here, not just in a spy's arguments.
+ *
+ * Each double honours the gates its `where` carries — the user behind the
+ * session, and `endedAt: null` on the row being stamped, closed or dropped — so
+ * a statement that lost one answers differently rather than only failing the
+ * scoping assertions.
+ */
+
+/**
+ * The session row an end stamps. `session.updateMany` writes through the gate
+ * it carries, so a second end of the same session is refused by the store the
+ * way Postgres would refuse it, and the read-back sees the `endedAt` the first
+ * one wrote.
+ */
+function armStoredSession(initial: SessionRow = sessionRow()): SessionRow {
+  const stored: SessionRow = { ...initial };
+
+  db.txSessionFindFirst.mockImplementation(
+    ({ where }: { where: { id?: string; userId: string; endedAt?: null } }) => {
+      if (where.userId !== USER_ID) {
+        return Promise.resolve(null);
+      }
+      if (where.id !== undefined && where.id !== stored.id) {
+        return Promise.resolve(null);
+      }
+      if (where.endedAt === null && stored.endedAt !== null) {
+        return Promise.resolve(null);
+      }
+
+      return Promise.resolve({ ...stored });
+    },
+  );
+  db.txSessionUpdateMany.mockImplementation(
+    ({
+      where,
+      data,
+    }: {
+      where: { id: string; userId: string; endedAt: null };
+      data: { endedAt?: Date; plannedMin?: number };
+    }) => {
+      if (
+        where.userId !== USER_ID ||
+        where.id !== stored.id ||
+        stored.endedAt !== null
+      ) {
+        return Promise.resolve({ count: 0 });
+      }
+
+      Object.assign(stored, data);
+
+      return Promise.resolve({ count: 1 });
+    },
+  );
+
+  return stored;
+}
+
+/**
+ * The session's `SessionTask` rows: read in `SESSION_TASK_ORDER_BY` order (the
+ * ids are handed in in that order) and updated one at a time by the end. The
+ * outcome and note the response carries are therefore the ones the service
+ * wrote, not values the arming spelled out.
+ */
+function armStoredSessionTasks(ids: string[]): SessionTaskRow[] {
+  const stored = ids.map(sessionTaskRow);
+
+  db.txSessionTaskFindMany.mockImplementation(
+    ({
+      where,
+    }: {
+      where: { sessionId: string; session: { userId: string } };
+    }) =>
+      where.session.userId === USER_ID && where.sessionId === SESSION_ID
+        ? Promise.resolve(stored.map((row) => ({ ...row })))
+        : Promise.resolve([]),
+  );
+  db.txSessionTaskUpdateMany.mockImplementation(
+    ({
+      where,
+      data,
+    }: {
+      where: { sessionId: string; taskId: string; session: { userId: string } };
+      data: { outcome: TaskOutcome; note: string | null };
+    }) => {
+      const match =
+        where.session.userId === USER_ID && where.sessionId === SESSION_ID
+          ? stored.find((row) => row.taskId === where.taskId)
+          : undefined;
+      if (match === undefined) {
+        return Promise.resolve({ count: 0 });
+      }
+
+      match.outcome = data.outcome;
+      match.note = data.note;
+
+      return Promise.resolve({ count: 1 });
+    },
+  );
+
+  return stored;
+}
+
+/**
+ * The session's segment chain, as the five statements an end issues against it
+ * see and leave it. `findMany` sorts the way `SEGMENT_ORDER_BY` asks Postgres
+ * to — `startedAt`, then `id` — so a split whose shares are shorter than a
+ * millisecond still comes back in a defined order.
+ *
+ * `findFirst` is the end's closing invariant probe, and it answers from the
+ * rows as the close (or the split) left them — which is the only way a test can
+ * tell "every segment was closed" from "the close matched the row it named":
+ * the probe is what refuses an ended session with a running clock, so a double
+ * that answered from the arming instead of from the writes would make it
+ * untestable.
+ */
+function armStoredSegments(initial: SegmentRow[]): SegmentRow[] {
+  // Copied row by row, not just the array: the doubles below close and drop
+  // these in place, and a shared row would carry one test's end into the next.
+  const stored = initial.map((row) => ({ ...row }));
+  const freshIds = [...SPLIT_SEGMENT_IDS];
+
+  db.txSessionSegmentFindMany.mockImplementation(
+    ({
+      where,
+    }: {
+      where: { sessionId: string; session: { userId: string } };
+    }) => {
+      if (where.session.userId !== USER_ID || where.sessionId !== SESSION_ID) {
+        return Promise.resolve([]);
+      }
+
+      return Promise.resolve(
+        [...stored]
+          .sort(
+            (left, right) =>
+              left.startedAt.getTime() - right.startedAt.getTime() ||
+              left.id.localeCompare(right.id),
+          )
+          .map((row) => ({ ...row })),
+      );
+    },
+  );
+  // Both closes go through here, and the `where` is what tells them apart: the
+  // end's close names no id and carries a `startedAt` ceiling, so it closes
+  // *every* open segment that began at or before the instant it is closing at.
+  // A segment that began after it is left open on purpose — the probe below is
+  // what that becomes.
+  db.txSessionSegmentUpdateMany.mockImplementation(
+    ({
+      where,
+      data,
+    }: {
+      where: {
+        id?: string;
+        sessionId: string;
+        endedAt: null;
+        startedAt?: { lte: Date };
+        session: { userId: string };
+      };
+      data: { endedAt: Date };
+    }) => {
+      if (where.session.userId !== USER_ID || where.sessionId !== SESSION_ID) {
+        return Promise.resolve({ count: 0 });
+      }
+
+      const ceiling = where.startedAt?.lte;
+      const matched = stored.filter(
+        (row) =>
+          row.endedAt === null &&
+          (where.id === undefined || row.id === where.id) &&
+          (ceiling === undefined ||
+            row.startedAt.getTime() <= ceiling.getTime()),
+      );
+      for (const row of matched) {
+        row.endedAt = data.endedAt;
+      }
+
+      return Promise.resolve({ count: matched.length });
+    },
+  );
+  db.txSessionSegmentFindFirst.mockImplementation(
+    ({
+      where,
+    }: {
+      where: { sessionId: string; endedAt: null; session: { userId: string } };
+    }) => {
+      if (where.session.userId !== USER_ID || where.sessionId !== SESSION_ID) {
+        return Promise.resolve(null);
+      }
+
+      const open = stored.find((row) => row.endedAt === null);
+
+      return Promise.resolve(open === undefined ? null : { ...open });
+    },
+  );
+  db.txSessionSegmentDeleteMany.mockImplementation(
+    ({
+      where,
+    }: {
+      where: {
+        id: string;
+        sessionId: string;
+        endedAt: null;
+        session: { userId: string };
+      };
+    }) => {
+      const index =
+        where.session.userId === USER_ID && where.sessionId === SESSION_ID
+          ? stored.findIndex(
+              (row) => row.id === where.id && row.endedAt === null,
+            )
+          : -1;
+      if (index === -1) {
+        return Promise.resolve({ count: 0 });
+      }
+
+      stored.splice(index, 1);
+
+      return Promise.resolve({ count: 1 });
+    },
+  );
+  db.txSessionSegmentCreateMany.mockImplementation(
+    ({
+      data,
+    }: {
+      data: {
+        sessionId: string;
+        taskId: string;
+        startedAt: Date;
+        endedAt: Date;
+      }[];
+    }) => {
+      for (const row of data) {
+        stored.push({
+          id: freshIds.shift() ?? `segment-cuid-m4t4-split-${stored.length}`,
+          taskId: row.taskId,
+          startedAt: row.startedAt,
+          endedAt: row.endedAt,
+        });
+      }
+
+      return Promise.resolve({ count: data.length });
+    },
+  );
+
+  return stored;
 }
 
 /** Set while the Google strategy double is installed; see `afterEach`. */
@@ -675,6 +1065,23 @@ describe("the sessions router", () => {
       startedAt: STARTED_AT,
       endedAt: null,
     });
+    // The chain read an end makes, armed to the same one running segment the
+    // open-segment probe above answers with, so the two cannot disagree about
+    // what the fixture session has on the clock. The end tests re-arm all five
+    // of these statements through the stores above.
+    db.txSessionSegmentFindMany.mockResolvedValue([
+      { id: SEGMENT_ID, taskId: TASK_A, startedAt: STARTED_AT, endedAt: null },
+    ]);
+    db.txSessionSegmentDeleteMany.mockResolvedValue({ count: 1 });
+    db.txSessionSegmentCreateMany.mockImplementation(
+      ({ data }: { data: unknown[] }) =>
+        Promise.resolve({ count: data.length }),
+    );
+    db.txSessionTaskUpdateMany.mockResolvedValue({ count: 1 });
+    db.txTaskUpdateMany.mockImplementation(
+      ({ where }: { where: { id: { in: string[] } } }) =>
+        Promise.resolve({ count: where.id.in.length }),
+    );
   });
 
   afterEach(() => {
@@ -1436,6 +1843,56 @@ describe("the sessions router", () => {
           endedAt: null,
         },
       ]);
+
+      // With no close to carry it, the session's own `endedAt: null` gate is
+      // re-asserted by a write that changes nothing — `plannedMin` set to the
+      // value just read — and it runs *before* the create, so an end that
+      // committed in between cannot be handed a segment that never closes.
+      expect(db.txSessionUpdateMany).toHaveBeenCalledWith({
+        where: { id: SESSION_ID, userId: USER_ID, endedAt: null },
+        data: { plannedMin: PLANNED_MIN },
+      });
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findFirst",
+        "sessionSegment.findFirst",
+        "session.updateMany",
+        "sessionSegment.create",
+        "session.findFirst",
+        "sessionTask.findMany",
+        "sessionSegment.findFirst",
+      ]);
+    });
+
+    it("answers 409 when an end wins the race against a switch that has nothing to close", async () => {
+      const { app, cookie } = await signedInApp();
+      // No open segment, so the switch takes the self-heal path — and its
+      // gated no-op write matches nothing, which is exactly what an `endSession`
+      // committing between this transaction's first read and here looks like:
+      // the session row it would have re-asserted the gate on is no longer open.
+      segments = armSegments([]);
+      db.txSessionUpdateMany.mockResolvedValue({ count: 0 });
+      vi.setSystemTime(SWITCHED_AT);
+
+      const response = await request(app)
+        .post(SWITCH_PATH)
+        .set("Cookie", cookie)
+        .send({ taskId: TASK_B });
+
+      // The same 409 a switch into an already-ended session gets, and — the
+      // point of the no-op write — no segment opened on a finished session,
+      // which nothing would ever have closed.
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      expect(db.txSessionSegmentCreate).not.toHaveBeenCalled();
+      expect(segments).toEqual([]);
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findFirst",
+        "sessionSegment.findFirst",
+        "session.updateMany",
+      ]);
+      expectNothingOutsideTransaction();
     });
 
     it("answers 409 when the open segment is closed between the read and the write", async () => {
@@ -1556,6 +2013,1109 @@ describe("the sessions router", () => {
     });
   });
 
+  describe("ending a session", () => {
+    /** The route under test, for the fixture session. */
+    const END_PATH = `/api/sessions/${SESSION_ID}/end`;
+
+    /** The segment store of the session under test, after the request. */
+    let segments: SegmentRow[];
+
+    /** A session that was never switched: one segment, running on `TASK_A`. */
+    function runningOnA(): SegmentRow[] {
+      return [
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: null,
+        },
+      ];
+    }
+
+    /**
+     * The chain two switches leave behind: `TASK_A`, then `TASK_B`, then back to
+     * `TASK_A` and still running. Three real measurements, which an end must
+     * keep rather than replace with a split.
+     */
+    function switchedChain(): SegmentRow[] {
+      return [
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+        {
+          id: SECOND_SEGMENT_ID,
+          taskId: TASK_B,
+          startedAt: SWITCHED_AT,
+          endedAt: SWITCHED_AGAIN_AT,
+        },
+        {
+          id: THIRD_SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: SWITCHED_AGAIN_AT,
+          endedAt: null,
+        },
+      ];
+    }
+
+    /**
+     * Arms a running session of this user's over `taskIds` with `chain` as its
+     * segments, and moves the clock to the instant the end will stamp. The
+     * three stores are the stateful ones — see the comment above
+     * `armStoredSession` — so everything asserted on the response below is
+     * something the service wrote during the request.
+     */
+    function armEndableSession(taskIds: string[], chain: SegmentRow[]): void {
+      armStoredSession();
+      armStoredSessionTasks(taskIds);
+      segments = armStoredSegments(chain);
+      vi.setSystemTime(END_AT);
+    }
+
+    /** `{ tasks }`, as the route's body: one entry per task, no notes. */
+    function reportAll(
+      taskIds: string[],
+      outcome: TaskOutcome,
+    ): EndSessionInput {
+      return { tasks: taskIds.map((taskId) => ({ taskId, outcome })) };
+    }
+
+    /** How long a reported segment ran, in milliseconds. */
+    function durationOf(segment: SessionSegmentDto): number {
+      expect(segment.endedAt, `segment ${segment.id} is still open`).not.toBe(
+        null,
+      );
+
+      return Date.parse(segment.endedAt ?? "") - Date.parse(segment.startedAt);
+    }
+
+    /** Every segment statement of an end that writes. */
+    const SEGMENT_WRITES: TxMethod[] = [
+      "sessionSegment.updateMany",
+      "sessionSegment.createMany",
+      "sessionSegment.deleteMany",
+    ];
+
+    /**
+     * The two ordering constraints the whole design rests on.
+     *
+     * The gated `endedAt` stamp runs before *every* segment statement: it is
+     * the row a concurrent `switchTask` contends on (see the self-heal path
+     * there), so once it has succeeded a switch can only be blocked or refused,
+     * and the segment work is reading a settled chain. A service that read or
+     * wrote segments first would pass every other assertion here and still lose
+     * that race.
+     *
+     * And the closing invariant probe runs after every segment write and before
+     * the first outcome write: it is the proof that no segment survived this
+     * transaction open, so asking it earlier would prove nothing, and asking it
+     * after the outcomes would mean a 409 that had already written them (inside
+     * a rolled-back transaction, but the ordering is the thing being designed).
+     */
+    function expectStampBeforeSegments(): void {
+      const methods = txCalls.map((call) => call.method);
+      const stamp = methods.indexOf("session.updateMany");
+      expect(stamp, "the end never stamped the session").toBeGreaterThan(-1);
+
+      const segmentStatements = methods
+        .map((method, index) => ({ method, index }))
+        .filter((entry) => entry.method.startsWith("sessionSegment."));
+      expect(
+        segmentStatements.length,
+        "no segment statement ran at all",
+      ).toBeGreaterThan(0);
+      for (const entry of segmentStatements) {
+        expect(entry.index, entry.method).toBeGreaterThan(stamp);
+      }
+
+      // The probe is `findFirst` on the segments — the first one of those after
+      // the stamp, since nothing else in an end issues it.
+      const probe = methods.indexOf("sessionSegment.findFirst");
+      expect(probe, "the end never checked the invariant").toBeGreaterThan(
+        stamp,
+      );
+      for (const entry of segmentStatements) {
+        if (SEGMENT_WRITES.includes(entry.method)) {
+          expect(entry.index, entry.method).toBeLessThan(probe);
+        }
+      }
+
+      const firstOutcome = methods.indexOf("sessionTask.updateMany");
+      if (firstOutcome !== -1) {
+        expect(probe).toBeLessThan(firstOutcome);
+      }
+    }
+
+    /**
+     * No segment of a finished session may end before it began: a clock that
+     * stepped backwards must not invert a row written when it was ahead.
+     */
+    function expectNoInvertedInterval(body: EndedSessionDto): void {
+      for (const segment of body.segments) {
+        expect(durationOf(segment), `segment ${segment.id}`).toBeGreaterThan(
+          -1,
+        );
+      }
+      expect(
+        Date.parse(body.endedAt) - Date.parse(body.startedAt),
+      ).toBeGreaterThan(-1);
+    }
+
+    it("stamps the session, closes its running segment and records every outcome", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE", note: NOTE_A },
+            { taskId: TASK_B, outcome: "PARTIAL", note: UNTRIMMED_NOTE_B },
+          ],
+        } satisfies EndSessionInput);
+
+      expect(response.status).toBe(200);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      // Spelled out rather than built from the service's mappers: this is the
+      // wire contract of a finished session, `endedAt` and the whole segment
+      // chain included. The two notes come back as stored — the second trimmed
+      // by the boundary schema — and the outcomes are the ones just written,
+      // since the store the read-back answers from is the store the writes went
+      // to.
+      expect(response.body).toEqual({
+        id: SESSION_ID,
+        plannedMin: PLANNED_MIN,
+        startedAt: STARTED_ISO,
+        endedAt: END_ISO,
+        tasks: [
+          recordedSessionTaskDto(TASK_A, "DONE", NOTE_A),
+          recordedSessionTaskDto(TASK_B, "PARTIAL", TRIMMED_NOTE_B),
+        ],
+        segments: [
+          {
+            id: SEGMENT_ID,
+            taskId: TASK_A,
+            startedAt: STARTED_ISO,
+            endedAt: SWITCHED_ISO,
+          },
+          {
+            id: SECOND_SEGMENT_ID,
+            taskId: TASK_B,
+            startedAt: SWITCHED_ISO,
+            endedAt: SWITCHED_AGAIN_ISO,
+          },
+          {
+            id: THIRD_SEGMENT_ID,
+            taskId: TASK_A,
+            startedAt: SWITCHED_AGAIN_ISO,
+            endedAt: END_ISO,
+          },
+        ],
+      } satisfies EndedSessionDto);
+
+      // The measured segments are left exactly as the switches wrote them: a
+      // session that was switched has earned its chain, so there is nothing to
+      // delete and nothing to split.
+      expect(db.txSessionSegmentDeleteMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+
+      // One close for whatever is open, named by no id at all: one open segment
+      // is the invariant and not a guarantee, and a close addressed to the row
+      // it had just read would commit a finished session with a second clock
+      // still running. The session's own `endedAt: null` gate is deliberately
+      // absent — the stamp above already set it inside this transaction, so the
+      // relation gate would match nothing — and `startedAt: { lte: now }` keeps
+      // the close off a segment that began after the instant it closes at.
+      expect(db.txSessionSegmentUpdateMany).toHaveBeenCalledTimes(1);
+      expect(lastArg(db.txSessionSegmentUpdateMany)).toEqual({
+        where: {
+          sessionId: SESSION_ID,
+          endedAt: null,
+          startedAt: { lte: END_AT },
+          session: { userId: USER_ID },
+        },
+        data: { endedAt: END_AT },
+      });
+      // And it closed the one that was open, leaving the two measured ones be.
+      expect(segments).toEqual([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+        {
+          id: SECOND_SEGMENT_ID,
+          taskId: TASK_B,
+          startedAt: SWITCHED_AT,
+          endedAt: SWITCHED_AGAIN_AT,
+        },
+        {
+          id: THIRD_SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: SWITCHED_AGAIN_AT,
+          endedAt: END_AT,
+        },
+      ]);
+
+      expect(db.txSessionUpdateMany).toHaveBeenCalledWith({
+        where: { id: SESSION_ID, userId: USER_ID, endedAt: null },
+        data: { endedAt: END_AT },
+      });
+      // One `Date`, not two clock reads: the session ends on the very instance
+      // its last segment closes on, so the chain sums to the elapsed exactly.
+      expect(
+        lastArg<{ data: { endedAt: Date } }>(db.txSessionSegmentUpdateMany).data
+          .endedAt,
+      ).toBe(
+        lastArg<{ data: { endedAt: Date } }>(db.txSessionUpdateMany).data
+          .endedAt,
+      );
+
+      // One outcome write per reported task, in request order, each scoped
+      // through the session relation rather than by the `[sessionId, taskId]`
+      // key alone.
+      expect(db.txSessionTaskUpdateMany).toHaveBeenCalledTimes(2);
+      expect(nthArg(db.txSessionTaskUpdateMany, 0)).toEqual({
+        where: {
+          sessionId: SESSION_ID,
+          taskId: TASK_A,
+          session: { userId: USER_ID },
+        },
+        data: { outcome: "DONE", note: NOTE_A },
+      });
+      expect(nthArg(db.txSessionTaskUpdateMany, 1)).toEqual({
+        where: {
+          sessionId: SESSION_ID,
+          taskId: TASK_B,
+          session: { userId: USER_ID },
+        },
+        data: { outcome: "PARTIAL", note: TRIMMED_NOTE_B },
+      });
+
+      // And the statuses propagate: `DONE` completes the task, `PARTIAL` moves
+      // it to `IN_PROGRESS` — the product call this milestone makes — each as
+      // one grouped write scoped by `userId`.
+      expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(2);
+      expect(nthArg(db.txTaskUpdateMany, 0)).toEqual({
+        where: { id: { in: [TASK_A] }, userId: USER_ID },
+        data: { status: "DONE" },
+      });
+      expect(nthArg(db.txTaskUpdateMany, 1)).toEqual({
+        where: { id: { in: [TASK_B] }, userId: USER_ID },
+        data: { status: "IN_PROGRESS" },
+      });
+
+      // Read, check, stamp, segments, the invariant probe, outcomes, statuses,
+      // then the three-statement read-back — all on one transaction client, so
+      // a refused end leaves the session running.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "session.updateMany",
+        "sessionSegment.findMany",
+        "sessionSegment.updateMany",
+        "sessionSegment.findFirst",
+        "sessionTask.updateMany",
+        "sessionTask.updateMany",
+        "task.updateMany",
+        "task.updateMany",
+        "session.findFirst",
+        "sessionTask.findMany",
+        "sessionSegment.findMany",
+      ]);
+      expect(new Set(txCalls.map((call) => call.tx)).size).toBe(1);
+      // Two transactions in all — the day rollover opens its own above the
+      // router.
+      expect(db.transaction).toHaveBeenCalledTimes(2);
+      expectNothingOutsideTransaction();
+      expectStampBeforeSegments();
+
+      // Nothing is left running: an ended session with an open segment would
+      // count time forever.
+      expect(segments.filter((row) => row.endedAt === null)).toEqual([]);
+    });
+
+    const SPLIT_CASES: { label: string; taskIds: string[] }[] = [
+      { label: "two", taskIds: [TASK_A, TASK_B] },
+      { label: "three", taskIds: [TASK_A, TASK_B, TASK_C] },
+    ];
+
+    for (const { label, taskIds } of SPLIT_CASES) {
+      it(`splits the session evenly across its ${label} tasks when it was never switched`, async () => {
+        const { app, cookie } = await signedInApp();
+        // One segment, more than one task: the lone segment holds the whole
+        // session on the task it opened on, which is not an answer.
+        armEndableSession(taskIds, runningOnA());
+        // The fixture earns its keep only if the division has a remainder.
+        expect(END_ELAPSED_MS % taskIds.length).toBeGreaterThan(0);
+
+        const response = await request(app)
+          .post(END_PATH)
+          .set("Cookie", cookie)
+          .send(reportAll(taskIds, "DONE"));
+
+        expect(response.status).toBe(200);
+
+        // The lone segment goes rather than being kept as the first share, and
+        // the delete names it by id with the gate the read relied on repeated.
+        expect(lastArg(db.txSessionSegmentDeleteMany)).toEqual({
+          where: {
+            id: SEGMENT_ID,
+            sessionId: SESSION_ID,
+            endedAt: null,
+            session: { userId: USER_ID },
+          },
+        });
+        // Replaced in one statement, not closed and extended: the split is
+        // written whole.
+        expect(db.txSessionSegmentUpdateMany).not.toHaveBeenCalled();
+        expect(db.txSessionSegmentCreateMany).toHaveBeenCalledTimes(1);
+
+        const written = lastArg<{
+          data: {
+            sessionId: string;
+            taskId: string;
+            startedAt: Date;
+            endedAt: Date;
+          }[];
+        }>(db.txSessionSegmentCreateMany);
+        // One row per task, in the session's own task order — not the order the
+        // request happened to report them in.
+        expect(written.data.map((row) => row.taskId)).toEqual(taskIds);
+        // Closed on arrival: `endedAt` is part of the row rather than a later
+        // update, so the split never leaves an open segment behind.
+        for (const row of written.data) {
+          expect(Object.keys(row).sort()).toEqual([
+            "endedAt",
+            "sessionId",
+            "startedAt",
+            "taskId",
+          ]);
+        }
+        // The last share ends on the very `Date` the session was stamped with.
+        expect(written.data.at(-1)?.endedAt).toBe(
+          lastArg<{ data: { endedAt: Date } }>(db.txSessionUpdateMany).data
+            .endedAt,
+        );
+
+        const body = response.body as EndedSessionDto;
+        expect(body.endedAt).toBe(END_ISO);
+        expect(body.segments).toHaveLength(taskIds.length);
+        expect(body.segments.map((segment) => segment.taskId)).toEqual(taskIds);
+        expect(body.segments.map((segment) => segment.id)).not.toContain(
+          SEGMENT_ID,
+        );
+
+        // Anchored on the session's own start, ending exactly at the instant it
+        // ended, with no gap or overlap at any seam: time per task is a
+        // partition of the session's elapsed, which is what the end-of-day
+        // summary reads off it.
+        expect(body.segments[0]?.startedAt).toBe(STARTED_ISO);
+        expect(body.segments.at(-1)?.endedAt).toBe(END_ISO);
+        for (const [index, segment] of body.segments.slice(1).entries()) {
+          expect(segment.startedAt, `segment ${index + 1}`).toBe(
+            body.segments[index]?.endedAt,
+          );
+        }
+
+        const durations = body.segments.map(durationOf);
+        expect(durations.reduce((total, span) => total + span, 0)).toBe(
+          END_ELAPSED_MS,
+        );
+        // Every share but the last is the floor of the division; the remainder
+        // lands in the *last* one, so nothing is lost to rounding.
+        const base = Math.floor(END_ELAPSED_MS / taskIds.length);
+        expect(durations.slice(0, -1)).toEqual(
+          durations.slice(0, -1).map(() => base),
+        );
+        expect(durations.at(-1)).toBe(base + (END_ELAPSED_MS % taskIds.length));
+
+        expectStampBeforeSegments();
+        expectNothingOutsideTransaction();
+      });
+    }
+
+    it("writes zero-length shares when the session ends in the millisecond it started", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, runningOnA());
+      // No time passed at all, so the split has nothing to divide: a blind
+      // `floor(elapsed / n)` is fine here, but a service that divided *by* the
+      // elapsed, or extrapolated from it, is not.
+      vi.setSystemTime(STARTED_AT);
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "NOT_STARTED"));
+
+      expect(response.status).toBe(200);
+      // A row per task all the same, so the summary still has something to read
+      // for each of them — and the order comes from the `id` tiebreak of
+      // `SEGMENT_ORDER_BY`, since every timestamp here is identical.
+      expect((response.body as EndedSessionDto).segments).toEqual([
+        {
+          id: SPLIT_SEGMENT_IDS[0],
+          taskId: TASK_A,
+          startedAt: STARTED_ISO,
+          endedAt: STARTED_ISO,
+        },
+        {
+          id: SPLIT_SEGMENT_IDS[1],
+          taskId: TASK_B,
+          startedAt: STARTED_ISO,
+          endedAt: STARTED_ISO,
+        },
+      ]);
+      expect((response.body as EndedSessionDto).endedAt).toBe(STARTED_ISO);
+    });
+
+    it("closes the one segment of a single-task session without rewriting it", async () => {
+      const { app, cookie } = await signedInApp();
+      // One segment, one task: the segment *is* the right answer, so there is
+      // nothing to split — the whole session belongs to that task.
+      armEndableSession([TASK_A], runningOnA());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll([TASK_A], "DONE"));
+
+      expect(response.status).toBe(200);
+      expect(db.txSessionSegmentDeleteMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+
+      const body = response.body as EndedSessionDto;
+      expect(body.segments).toEqual([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_ISO,
+          endedAt: END_ISO,
+        },
+      ]);
+      expect(body.segments.map(durationOf)).toEqual([END_ELAPSED_MS]);
+      expectStampBeforeSegments();
+    });
+
+    it("leaves a switched session's segments alone when none of them is open", async () => {
+      const { app, cookie } = await signedInApp();
+      // Two closed segments and nothing running — the state a half-finished end
+      // leaves behind. The close is still issued and matches nothing, which is
+      // the ordinary answer here and *not* a lost race: a zero count is the one
+      // the service deliberately does not check, because it cannot tell the two
+      // apart. The invariant probe is what can, and it finds nothing open.
+      armEndableSession(SESSION_TASK_IDS, switchedChain().slice(0, 2));
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "PARTIAL"));
+
+      expect(response.status).toBe(200);
+      expect(db.txSessionSegmentUpdateMany).toHaveBeenCalledTimes(1);
+      expect(db.txSessionSegmentDeleteMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+      expect((response.body as EndedSessionDto).segments).toEqual([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_ISO,
+          endedAt: SWITCHED_ISO,
+        },
+        {
+          id: SECOND_SEGMENT_ID,
+          taskId: TASK_B,
+          startedAt: SWITCHED_ISO,
+          endedAt: SWITCHED_AGAIN_ISO,
+        },
+      ]);
+      // The outcomes are still recorded, and the session is still stamped.
+      expect((response.body as EndedSessionDto).endedAt).toBe(END_ISO);
+      expect(db.txSessionTaskUpdateMany).toHaveBeenCalledTimes(2);
+    });
+
+    it("ends a multi-task session whose lone segment is already closed", async () => {
+      const { app, cookie } = await signedInApp();
+      // One segment and two tasks, as the even split requires — except this
+      // segment is *closed*. That is not an unswitched session, it is a session
+      // whose clock was already stopped, and splitting it would delete a real
+      // measurement. The split's delete would in fact refuse (its gate names
+      // `endedAt: null`), which would strand such a session in a 409 that no
+      // retry could ever clear: hence the extra condition on the branch.
+      armEndableSession(SESSION_TASK_IDS, [
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+      ]);
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "PARTIAL"));
+
+      expect(response.status).toBe(200);
+      expect(db.txSessionSegmentDeleteMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+      // The measurement survives exactly as it was, and the session still ends.
+      expect((response.body as EndedSessionDto).segments).toEqual([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_ISO,
+          endedAt: SWITCHED_ISO,
+        },
+      ]);
+      expect((response.body as EndedSessionDto).endedAt).toBe(END_ISO);
+      expect(segments).toEqual([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+      ]);
+      expect(db.txSessionTaskUpdateMany).toHaveBeenCalledTimes(2);
+    });
+
+    it("closes every open segment of a session whose invariant was already broken", async () => {
+      const { app, cookie } = await signedInApp();
+      // Two segments running at once — what two switches racing through their
+      // self-heal path can leave behind. A close addressed to the single id it
+      // had read would commit a finished session with the other still running.
+      armEndableSession(SESSION_TASK_IDS, [
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+        {
+          id: SECOND_SEGMENT_ID,
+          taskId: TASK_B,
+          startedAt: SWITCHED_AT,
+          endedAt: null,
+        },
+        {
+          id: THIRD_SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: SWITCHED_AGAIN_AT,
+          endedAt: null,
+        },
+      ]);
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(200);
+      // One statement, both rows — and the invariant probe that follows it
+      // therefore finds nothing.
+      expect(db.txSessionSegmentUpdateMany).toHaveBeenCalledTimes(1);
+      expect(segments.filter((row) => row.endedAt === null)).toEqual([]);
+      expect(
+        (response.body as EndedSessionDto).segments.map(
+          (segment) => segment.endedAt,
+        ),
+      ).toEqual([SWITCHED_ISO, END_ISO, END_ISO]);
+      expect(db.txSessionSegmentDeleteMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+      expectStampBeforeSegments();
+    });
+
+    it("refuses an end when a segment began after the instant it closes at", async () => {
+      const { app, cookie } = await signedInApp();
+      // A segment that started *after* this end's instant: a switch whose clock
+      // ran ahead, committing in the window between the stamp and the segment
+      // read. Closing it at `now` would give it a negative length, and it is
+      // not this transaction's row to re-time — so the close leaves it, and the
+      // invariant probe turns its survival into a refusal the client can retry.
+      armEndableSession(SESSION_TASK_IDS, [
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: SWITCHED_AT,
+        },
+        {
+          id: SECOND_SEGMENT_ID,
+          taskId: TASK_B,
+          startedAt: AHEAD_OF_END_AT,
+          endedAt: null,
+        },
+      ]);
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      // The ceiling is what kept the close off that row: no back-dated
+      // `endedAt`, so the chain holds no inverted interval.
+      expect(
+        lastArg<{ where: { startedAt: { lte: Date } } }>(
+          db.txSessionSegmentUpdateMany,
+        ).where.startedAt,
+      ).toEqual({ lte: END_AT });
+      expect(
+        segments.find((row) => row.id === SECOND_SEGMENT_ID)?.endedAt,
+      ).toBeNull();
+      // And it stopped at the probe: no outcome and no task status was written
+      // for a session that is not, in the end, finished.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "session.updateMany",
+        "sessionSegment.findMany",
+        "sessionSegment.updateMany",
+        "sessionSegment.findFirst",
+      ]);
+      expect(db.txSessionTaskUpdateMany).not.toHaveBeenCalled();
+      expect(db.txTaskUpdateMany).not.toHaveBeenCalled();
+      expectNothingOutsideTransaction();
+    });
+
+    const BACKWARDS_CASES: { label: string; taskIds: string[] }[] = [
+      { label: "the one segment of a single-task session", taskIds: [TASK_A] },
+      { label: "the shares of an even split", taskIds: SESSION_TASK_IDS },
+    ];
+
+    for (const { label, taskIds } of BACKWARDS_CASES) {
+      it(`floors a backwards clock at the session's own start when closing ${label}`, async () => {
+        const { app, cookie } = await signedInApp();
+        armEndableSession(taskIds, runningOnA());
+        // The clock has stepped back behind the session's start: ending at it
+        // literally would give the session a negative length and — through the
+        // split's division — segments that end before they begin.
+        vi.setSystemTime(BEFORE_STARTED_AT);
+
+        const response = await request(app)
+          .post(END_PATH)
+          .set("Cookie", cookie)
+          .send(reportAll(taskIds, "DONE"));
+
+        expect(response.status).toBe(200);
+
+        const body = response.body as EndedSessionDto;
+        // Floored once, before every write, so the stamp and every segment
+        // still share one instant — the session's own start, not the clock's.
+        expect(body.endedAt).toBe(STARTED_ISO);
+        expect(body.segments).toHaveLength(taskIds.length);
+        expect(body.segments.map((segment) => segment.endedAt)).toEqual(
+          taskIds.map(() => STARTED_ISO),
+        );
+        expect(body.segments.map(durationOf)).toEqual(taskIds.map(() => 0));
+        expectNoInvertedInterval(body);
+        expect(
+          lastArg<{ data: { endedAt: Date } }>(db.txSessionUpdateMany).data
+            .endedAt,
+        ).toEqual(STARTED_AT);
+      });
+    }
+
+    const MISMATCHES: { label: string; tasks: EndSessionInput["tasks"] }[] = [
+      {
+        label: "leaves one of the session's tasks unreported",
+        tasks: [{ taskId: TASK_A, outcome: "DONE" }],
+      },
+      {
+        label: "reports a task the session does not hold",
+        tasks: [
+          { taskId: TASK_A, outcome: "DONE" },
+          { taskId: TASK_B, outcome: "DONE" },
+          { taskId: TASK_C, outcome: "DONE" },
+        ],
+      },
+      {
+        // Same count, different members: the check is set equality and not a
+        // length comparison, which this is the only case to prove.
+        label: "swaps one of the session's tasks for another of this user's",
+        tasks: [
+          { taskId: TASK_A, outcome: "DONE" },
+          { taskId: TASK_C, outcome: "DONE" },
+        ],
+      },
+    ];
+
+    for (const { label, tasks } of MISMATCHES) {
+      it(`refuses an end that ${label}, before any write`, async () => {
+        const { app, cookie } = await signedInApp();
+        armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+        const response = await request(app)
+          .post(END_PATH)
+          .set("Cookie", cookie)
+          .send({ tasks });
+
+        // A 400 and not a 404: ending says how every task in the session
+        // finished, so a list that is not that set is a client bug — the tasks
+        // named may well all be this user's. Raised in the shape the validate
+        // middleware would have, since only the stored rows know the set.
+        expect(response.status).toBe(400);
+        expect(response.body.error).toBe("Bad Request");
+        expect(Object.keys(response.body.fields)).toEqual(["tasks"]);
+        expect(response.body.fields.tasks).toBe(
+          "Report an outcome for each of this session's tasks, and no others",
+        );
+        expectNoWrite();
+        // And it stopped at the two reads: the session is still running, with
+        // its segments as they were.
+        expect(txCalls.map((call) => call.method)).toEqual([
+          "session.findFirst",
+          "sessionTask.findMany",
+        ]);
+        expect(segments).toEqual(switchedChain());
+      });
+    }
+
+    it("refuses a repeated task id at the boundary, before any statement", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: TASK_A, outcome: "PARTIAL" },
+          ],
+        } satisfies EndSessionInput);
+
+      // Two outcomes for one task is not a request to resolve by picking one:
+      // it dies at the validator, which is why the service's set check never
+      // has to consider a duplicate.
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      expect(Object.keys(response.body.fields)).toEqual(["tasks"]);
+      expectNoWrite();
+      expectNoSessionQuery();
+    });
+
+    it("refuses an outcome that is not one of the three", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [{ taskId: TASK_A, outcome: "SKIPPED" }] });
+
+      expect(response.status).toBe(400);
+      // Filed under the entry that is wrong, not the whole list.
+      expect(Object.keys(response.body.fields)).toEqual(["tasks[0].outcome"]);
+      expectNoSessionQuery();
+    });
+
+    it("refuses a body that reports on no tasks, before any statement", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [] });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      expect(Object.keys(response.body.fields)).toEqual(["tasks"]);
+      expectNoSessionQuery();
+    });
+
+    it("refuses an end on a session that has already ended", async () => {
+      const { app, cookie } = await signedInApp();
+      armStoredSessionTasks(SESSION_TASK_IDS);
+      segments = armStoredSegments(switchedChain());
+      armStoredSession(sessionRow({ endedAt: ENDED_AT }));
+      vi.setSystemTime(END_AT);
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      // The ended check runs ahead of everything else, so a finished session's
+      // outcomes cannot be rewritten and its `endedAt` cannot be moved.
+      expect(txCalls.map((call) => call.method)).toEqual(["session.findFirst"]);
+      expectNoWrite();
+    });
+
+    it("refuses a second end of the same session", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"))
+        .expect(200);
+
+      // The stores keep what the first end wrote, so the second request is the
+      // real thing a double-tapped "end session" button sends — not an arming
+      // that says the session was already over.
+      txCalls.length = 0;
+      for (const spy of writeSpies()) {
+        spy.mockClear();
+      }
+
+      const again = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "PARTIAL"));
+
+      expect(again.status).toBe(409);
+      expect(again.body).toEqual({ error: "Conflict" });
+      expect(txCalls.map((call) => call.method)).toEqual(["session.findFirst"]);
+      expectNoWrite();
+      // And the first end's record stands: the retry did not overwrite the
+      // outcomes with its own.
+      expect(segments.filter((row) => row.endedAt === null)).toEqual([]);
+    });
+
+    it("answers 409 when the session ends between the read and the stamp", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+      // The read saw a running session, and then the stamp matched nothing —
+      // what another end committing in between looks like: the `where` carries
+      // `endedAt: null` and Postgres re-evaluates it at the write.
+      db.txSessionUpdateMany.mockResolvedValue({ count: 0 });
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      // The lost race stops at the stamp: the segments are never read, let
+      // alone rewritten, and no outcome or status is written.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "session.updateMany",
+      ]);
+      expect(db.txSessionSegmentFindMany).not.toHaveBeenCalled();
+      expect(db.txSessionTaskUpdateMany).not.toHaveBeenCalled();
+      expect(db.txTaskUpdateMany).not.toHaveBeenCalled();
+      expect(segments).toEqual(switchedChain());
+      expectNothingOutsideTransaction();
+    });
+
+    it("answers 409 when a switch beats the even split to the lone segment", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, runningOnA());
+      // The delete matched nothing: a `switchTask` committing between the
+      // segment read and here has closed that segment and opened a replacement
+      // this split knows nothing about. Dropping it anyway would leave the
+      // replacement open on a session that has ended.
+      db.txSessionSegmentDeleteMany.mockResolvedValue({ count: 0 });
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      // The transaction stops at the delete, so the split is never written and
+      // no outcome or status is either — and the `endedAt` the stamp wrote
+      // rolls back with it, which is why the client's retry can end the session
+      // for real.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "session.updateMany",
+        "sessionSegment.findMany",
+        "sessionSegment.deleteMany",
+      ]);
+      expect(db.txSessionSegmentCreateMany).not.toHaveBeenCalled();
+      expect(db.txSessionTaskUpdateMany).not.toHaveBeenCalled();
+      expect(db.txTaskUpdateMany).not.toHaveBeenCalled();
+      expectNothingOutsideTransaction();
+    });
+
+    it("answers 409 when a segment is still running after the close", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession([TASK_A], runningOnA());
+      // The close matched nothing *and* the chain is still open — a row the
+      // close was not addressed to, which is what a switch committing inside
+      // this transaction's window leaves behind. The close's own count cannot
+      // tell this from an already-closed chain, so it does not try: the
+      // invariant probe is what refuses.
+      db.txSessionSegmentUpdateMany.mockResolvedValue({ count: 0 });
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll([TASK_A], "DONE"));
+
+      // Same answer as the split's lost race: an ended session with a segment
+      // nothing will ever close is the one outcome worth refusing for.
+      expect(response.status).toBe(409);
+      expect(response.body).toEqual({ error: "Conflict" });
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "session.updateMany",
+        "sessionSegment.findMany",
+        "sessionSegment.updateMany",
+        "sessionSegment.findFirst",
+      ]);
+      expect(db.txSessionTaskUpdateMany).not.toHaveBeenCalled();
+      expect(db.txTaskUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 for a session id that matches no row of this user's", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(`/api/sessions/${OTHER_SESSION_ID}/end`)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "DONE"));
+
+      expect(response.status).toBe(404);
+      expect(response.body).toEqual({ error: "Not Found" });
+      expect(
+        lastArg<{ where: Record<string, unknown> }>(db.txSessionFindFirst)
+          .where,
+      ).toEqual({ id: OTHER_SESSION_ID, userId: USER_ID });
+      expect(txCalls.map((call) => call.method)).toEqual(["session.findFirst"]);
+      expectNoWrite();
+    });
+
+    it("records an absent note as null rather than leaving it unset", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: TASK_B, outcome: "PARTIAL", note: NOTE_A },
+          ],
+        } satisfies EndSessionInput);
+
+      expect(response.status).toBe(200);
+      // Written as `null`, not skipped: ending a session says what it says
+      // about every task in it, including that there is no note this time — so
+      // a note from an earlier end cannot survive as this session's.
+      expect(
+        nthArg<{ data: unknown }>(db.txSessionTaskUpdateMany, 0).data,
+      ).toEqual({ outcome: "DONE", note: null });
+      expect(
+        nthArg<{ data: unknown }>(db.txSessionTaskUpdateMany, 1).data,
+      ).toEqual({ outcome: "PARTIAL", note: NOTE_A });
+      expect((response.body as EndedSessionDto).tasks).toEqual([
+        recordedSessionTaskDto(TASK_A, "DONE"),
+        recordedSessionTaskDto(TASK_B, "PARTIAL", NOTE_A),
+      ]);
+    });
+
+    it("writes no task status at all when nothing in the session was started", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession(SESSION_TASK_IDS, switchedChain());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send(reportAll(SESSION_TASK_IDS, "NOT_STARTED"));
+
+      expect(response.status).toBe(200);
+      // `NOT_STARTED` says nothing about the task that its own status does not
+      // already say, so the task row is left exactly as it was — not written
+      // back to `NOT_STARTED`, which would undo an earlier `IN_PROGRESS`.
+      expect(db.txTaskUpdateMany).not.toHaveBeenCalled();
+      // The session's own record is still written, though: that is where
+      // "didn't get to it" lives.
+      expect(db.txSessionTaskUpdateMany).toHaveBeenCalledTimes(2);
+      expect((response.body as EndedSessionDto).tasks).toEqual([
+        recordedSessionTaskDto(TASK_A, "NOT_STARTED"),
+        recordedSessionTaskDto(TASK_B, "NOT_STARTED"),
+      ]);
+    });
+
+    it("leaves the task of a NOT_STARTED outcome out of the status writes", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession([TASK_A, TASK_B, TASK_C], runningOnA());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: TASK_B, outcome: "NOT_STARTED" },
+            { taskId: TASK_C, outcome: "NOT_STARTED" },
+          ],
+        } satisfies EndSessionInput);
+
+      expect(response.status).toBe(200);
+      expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(1);
+      expect(lastArg(db.txTaskUpdateMany)).toEqual({
+        where: { id: { in: [TASK_A] }, userId: USER_ID },
+        data: { status: "DONE" },
+      });
+    });
+
+    it("groups the ids by the status they take, one statement per group", async () => {
+      const { app, cookie } = await signedInApp();
+      armEndableSession([TASK_A, TASK_B, TASK_C], runningOnA());
+
+      const response = await request(app)
+        .post(END_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: TASK_C, outcome: "PARTIAL" },
+            { taskId: TASK_B, outcome: "DONE" },
+          ],
+        } satisfies EndSessionInput);
+
+      expect(response.status).toBe(200);
+      // Two statements for three tasks: one `in` list per status, in request
+      // order inside each group.
+      expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(2);
+      expect(nthArg(db.txTaskUpdateMany, 0)).toEqual({
+        where: { id: { in: [TASK_A, TASK_B] }, userId: USER_ID },
+        data: { status: "DONE" },
+      });
+      expect(nthArg(db.txTaskUpdateMany, 1)).toEqual({
+        where: { id: { in: [TASK_C] }, userId: USER_ID },
+        data: { status: "IN_PROGRESS" },
+      });
+    });
+
+    it("validates the id ahead of the body", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post("/api/sessions/not a cuid/end")
+        .set("Cookie", cookie)
+        .send({ tasks: [] });
+
+      // Both are invalid; only the id is reported, which is what proves the
+      // param validator ran first and short-circuited.
+      expect(response.status).toBe(400);
+      expect(Object.keys(response.body.fields)).toEqual(["id"]);
+      expectNoSessionQuery();
+    });
+  });
+
   describe("cross-user isolation", () => {
     /** Two users' rows; the doubles answer only what a `where` matches. */
     const SESSIONS: { row: SessionRow; userId: string }[] = [
@@ -1658,6 +3218,50 @@ describe("the sessions router", () => {
       expectNoWrite();
     });
 
+    it("refuses an end on another user's session id as a 404", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(`/api/sessions/${OTHER_SESSION_ID}/end`)
+        .set("Cookie", cookie)
+        .send({ tasks: [{ taskId: TASK_A, outcome: "DONE" }] });
+
+      // The other user's session is a real, running row — it is the `userId` in
+      // the `where` that makes it unreachable, and unreachable reads as absent.
+      // Nothing of theirs is stamped, closed or settled.
+      expect(response.status).toBe(404);
+      expect(response.body).toEqual({ error: "Not Found" });
+      expect(lastArg<SessionWhere>(db.txSessionFindFirst).where).toEqual({
+        id: OTHER_SESSION_ID,
+        userId: USER_ID,
+      });
+      expectNoWrite();
+    });
+
+    it("refuses an end reporting another user's task id without writing", async () => {
+      const { app, cookie } = await signedInApp();
+      armStoredSessionTasks(SESSION_TASK_IDS);
+      armStoredSegments([]);
+      armStoredSession();
+
+      const response = await request(app)
+        .post(`/api/sessions/${SESSION_ID}/end`)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: OTHER_TASK_ID, outcome: "DONE" },
+          ],
+        });
+
+      // A foreign task id is just a task this session does not hold: the same
+      // 400 as one of this user's own, and refused before the first write —
+      // so it never reaches the grouped `Task` status update.
+      expect(response.status).toBe(400);
+      expect(Object.keys(response.body.fields)).toEqual(["tasks"]);
+      expectNoWrite();
+    });
+
     it("refuses a switch to another user's task id without writing", async () => {
       const { app, cookie } = await signedInApp();
 
@@ -1736,6 +3340,54 @@ describe("the sessions router", () => {
         ).where.session.userId,
       ).toBe(USER_ID);
     });
+
+    it("scopes every statement of an end to the signed-in user", async () => {
+      const { app, cookie } = await signedInApp();
+      // The stateful stores, so the end gets as far as the read-back: the
+      // block's own doubles answer a running session forever, and
+      // `readEndedSession` would (rightly) 409 on one.
+      armStoredSession();
+      armStoredSessionTasks(SESSION_TASK_IDS);
+      armStoredSegments([
+        {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_AT,
+          endedAt: null,
+        },
+      ]);
+      vi.setSystemTime(END_AT);
+
+      await request(app)
+        .post(`/api/sessions/${SESSION_ID}/end`)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { taskId: TASK_A, outcome: "DONE" },
+            { taskId: TASK_B, outcome: "DONE" },
+          ],
+        })
+        .expect(200);
+
+      // Thirteen statements, including all five writes an end can make — the
+      // stamp, the split's delete and create, the outcome writes and the task
+      // status update — and the invariant probe. The child tables are reached
+      // through `session: { userId }` because they have no `userId` column of
+      // their own; the `Task` write has one, and names it beside the ids.
+      expect(txCalls).toHaveLength(13);
+      for (const call of txCalls) {
+        expectScopedToUser(call, SESSION_ID);
+      }
+      expect(
+        lastArg<{ where: { userId: string } }>(db.txTaskUpdateMany).where
+          .userId,
+      ).toBe(USER_ID);
+      expect(
+        lastArg<{ where: { session: { userId: string } } }>(
+          db.txSessionSegmentDeleteMany,
+        ).where.session.userId,
+      ).toBe(USER_ID);
+    });
   });
 
   describe("the auth gate", () => {
@@ -1757,6 +3409,17 @@ describe("the sessions router", () => {
       const response = await request(buildApp())
         .post(`/api/sessions/${SESSION_ID}/switch`)
         .send({ taskId: TASK_A });
+
+      expect(response.status).toBe(401);
+      expect(response.body).toEqual({ error: "Unauthorized" });
+      expect(db.findUnique).not.toHaveBeenCalled();
+      expectNoSessionQuery();
+    });
+
+    it("refuses an unauthenticated end before any service code runs", async () => {
+      const response = await request(buildApp())
+        .post(`/api/sessions/${SESSION_ID}/end`)
+        .send({ tasks: [{ taskId: TASK_A, outcome: "DONE" }] });
 
       expect(response.status).toBe(401);
       expect(response.body).toEqual({ error: "Unauthorized" });

@@ -1,5 +1,5 @@
-// Pomodoro sessions: start one, switch the task it is on, and make a running
-// one longer. Same three steps
+// Pomodoro sessions: start one, switch the task it is on, make a running one
+// longer, and end it. Same three steps
 // per handler as `routes/tasks.ts` and nothing else — read the validated input
 // through the validator that parsed it, call the service with the session's user
 // id, shape the response. No business logic, no query, no try/catch; Express 5
@@ -13,11 +13,13 @@ import { Router } from "express";
 import { userIdOf } from "../auth/requireAuth.js";
 import { validate } from "../middleware/validate.js";
 import {
+  endSession,
   extendSession,
   startSession,
   switchTask,
 } from "../services/sessions.js";
 import {
+  endSessionSchema,
   extendSessionSchema,
   sessionIdParamsSchema,
   startSessionSchema,
@@ -30,6 +32,7 @@ import {
 const validateStart = validate(startSessionSchema);
 const validateSwitch = validate(switchTaskSchema);
 const validateExtend = validate(extendSessionSchema);
+const validateEnd = validate(endSessionSchema);
 const validateSessionId = validate(sessionIdParamsSchema, "params");
 
 export const sessionsRouter = Router();
@@ -81,6 +84,28 @@ sessionsRouter.patch(
     // The session comes back in full rather than a 204: the timer screen
     // renders from exactly this shape, and the extend is the one write that
     // changes what it counts down to.
+    res.json(session);
+  },
+);
+
+// POST for the reason the switch above is one: ending is an action on the
+// session — stamp it, close its clock, record how each task went — and the body
+// is what the user filled in, not a field of the session being set. `:id`
+// first, as on the two routes above.
+sessionsRouter.post(
+  "/:id/end",
+  validateSessionId,
+  validateEnd,
+  async (req, res) => {
+    const session = await endSession(
+      userIdOf(req),
+      validateSessionId.data(req).id,
+      validateEnd.data(req),
+    );
+
+    // 200 and the finished session, not a 201 or a 204: nothing new is created
+    // that the client addresses, and the wrap-up screen reads the segments and
+    // outcomes straight off this shape.
     res.json(session);
   },
 );
