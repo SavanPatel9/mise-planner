@@ -143,6 +143,29 @@ const SEGMENT_ORDER_BY: {
   id?: SortDirection;
 }[] = [{ startedAt: "asc" }, { id: "asc" }];
 
+/**
+ * The order the "where I left off" lookup reads candidate notes in: newest
+ * ended session first, so the first row seen per task is the note shown. The
+ * direction is spelled literally rather than through `SortDirection`, which
+ * stays the single direction the two orders above sort in.
+ *
+ * `endedAt` is the session's and not the row's, because "most recent prior
+ * session" is a fact about the session — a note edited later does not make it
+ * the one the user left off at. `createdAt` and `sessionId` are tiebreaks of
+ * the kind `SESSION_TASK_ORDER_BY` describes: two sessions can be stamped
+ * ended at the same millisecond, and `sessionId` is what makes a re-read of
+ * that pair return the same note twice.
+ */
+const PRIOR_NOTE_ORDER_BY: {
+  session?: { endedAt: "desc" };
+  createdAt?: "desc";
+  sessionId?: "desc";
+}[] = [
+  { session: { endedAt: "desc" } },
+  { createdAt: "desc" },
+  { sessionId: "desc" },
+];
+
 /** `userId` spelled as required, so no `where` in this module can omit it. */
 interface UserScope {
   userId: string;
@@ -190,6 +213,7 @@ interface SessionChildScope {
 type FindSessionArgs = {
   where: UserScope & ({ id: string } | { endedAt: null });
   select: SessionSelect;
+  orderBy?: { startedAt: "desc" };
 };
 
 type CreateSessionArgs = {
@@ -217,9 +241,43 @@ type FindTasksArgs = {
   select: TaskSelect;
 };
 
+/** Every `SessionTask` of one session — what both full session reads start from. */
+type FindSessionTasksWhere = SessionChildScope;
+
+/**
+ * The "where I left off" lookup: the stored notes a set of tasks picked up in
+ * *other*, already-ended sessions of this user's.
+ *
+ * Each clause carries its weight. `note: { not: null }` is why a task's last
+ * session without a note does not shadow an older one that has one — the
+ * question is "what did I last write down about this task", not "what happened
+ * in the most recent session". `sessionId: { not: … }` excludes the session
+ * being read, so a session re-read after its own end does not quote itself.
+ * `session: { endedAt: { not: null } }` keeps a note out until the session that
+ * holds it is finished, and `session: { userId }` is this model's only route to
+ * the user, exactly as in the reads above — the `taskId`s come from the user's
+ * own session, but the rows matched against them do not.
+ */
+type FindPriorNotesWhere = {
+  taskId: { in: string[] };
+  note: { not: null };
+  sessionId: { not: string };
+  session: UserScope & { endedAt: { not: null } };
+};
+
+/**
+ * The two `sessionTask.findMany` reads, sharing an argument type the way the
+ * two segment closes share `CloseSegmentArgs`: the union sits in the `where`
+ * (and the matching `orderBy`) rather than in a second signature, for the
+ * inference reason the note above gives.
+ *
+ * Both share `SESSION_TASK_SELECT`, so the method keeps one return type. The
+ * prior-note read therefore joins a task it has no use for — the price of not
+ * giving this method a second row shape, which is what the `select` would cost.
+ */
 type FindSessionTasksArgs = {
-  where: SessionChildScope;
-  orderBy: typeof SESSION_TASK_ORDER_BY;
+  where: FindSessionTasksWhere | FindPriorNotesWhere;
+  orderBy: typeof SESSION_TASK_ORDER_BY | typeof PRIOR_NOTE_ORDER_BY;
   select: SessionTaskSelect;
 };
 
@@ -366,11 +424,13 @@ type UpdateTaskStatusArgs = {
  * fifteen so a transaction callback cannot reach for a client that is not the
  * transactional one.
  *
- * `sessionSegment.updateMany` carries both closes, which is why its `where` is
- * a union — see `CloseSegmentArgs`. The union has to sit inside the argument
- * type rather than being two argument types on the method: a generic Prisma
- * method is not assignable to one whose parameter is a union of object types,
- * the same inference limit the note above describes.
+ * `sessionSegment.updateMany` carries both closes, and `sessionTask.findMany`
+ * both the session's own tasks and the prior-note lookup, which is why each of
+ * their `where`s is a union — see `CloseSegmentArgs` and
+ * `FindSessionTasksArgs`. The union has to sit inside the argument type rather
+ * than being two argument types on the method: a generic Prisma method is not
+ * assignable to one whose parameter is a union of object types, the same
+ * inference limit the note above describes.
  */
 export interface SessionTransactionClient {
   session: {
@@ -443,10 +503,18 @@ function badRequest(field: string, message: string): AppError {
   return new AppError(400, "Bad Request", { [field]: message });
 }
 
-/** Field by field, never a spread: the DTO is the contract, not the row. */
+/**
+ * Field by field, never a spread: the DTO is the contract, not the row.
+ *
+ * `lastNote` is passed in rather than read off `stored`: it comes from a
+ * *different* `SessionTask` row — the newest ended session that wrote a note
+ * for this task — and only `getActiveSession` looks it up. Every other caller
+ * passes null, which is what the start, switch, extend and end responses carry.
+ */
 function toSessionTaskDto(
   task: TaskRow,
   stored: StoredSessionTask,
+  lastNote: string | null,
 ): SessionTaskDto {
   return {
     taskId: task.id,
@@ -456,9 +524,7 @@ function toSessionTaskDto(
     priority: task.priority,
     outcome: stored.outcome,
     note: stored.note,
-    // The most recent *prior* session's note for this task. Always null here:
-    // the lookup that fills it lands in M4-T5.
-    lastNote: null,
+    lastNote,
   };
 }
 
@@ -516,9 +582,60 @@ async function readActiveSession(
 
   return toActiveSessionDto(
     session,
-    taskRows.map((row) => toSessionTaskDto(row.task, row)),
+    taskRows.map((row) => toSessionTaskDto(row.task, row, null)),
     openSegment,
   );
+}
+
+/**
+ * The most recent note each of these tasks was left with, from a prior ended
+ * session — the "where I left off" line the timer screen shows. Tasks with no
+ * such note are simply absent from the map; the caller reads that as null.
+ *
+ * One statement for the whole set, never one per task: the rows come back
+ * newest-ended-session first (`PRIOR_NOTE_ORDER_BY`) and the first one seen for
+ * a `taskId` wins, so the reduce below is what turns a single ordered read into
+ * a per-task answer. It is unbounded by design — a task's history is as long as
+ * it is — which is affordable because `SessionTask` is indexed on `taskId` and
+ * the filter is a handful of ids from one session.
+ *
+ * The notes are the user's own words. They ride the response and are never
+ * logged, here or anywhere this map is passed.
+ */
+async function readPriorNotes(
+  tx: SessionTransactionClient,
+  userId: string,
+  sessionId: string,
+  taskIds: string[],
+): Promise<Map<string, string>> {
+  // Nothing to look up, and `taskId: { in: [] }` would be a statement that
+  // cannot match a row — a session with no tasks is not a state this module
+  // writes, but the read does not depend on that.
+  if (taskIds.length === 0) {
+    return new Map();
+  }
+
+  const rows = await tx.sessionTask.findMany({
+    where: {
+      taskId: { in: taskIds },
+      note: { not: null },
+      sessionId: { not: sessionId },
+      session: { userId, endedAt: { not: null } },
+    },
+    orderBy: PRIOR_NOTE_ORDER_BY,
+    select: SESSION_TASK_SELECT,
+  });
+
+  const notes = new Map<string, string>();
+  for (const row of rows) {
+    // `note` is non-null by the `where`, so the guard is the type's and not the
+    // query's: a null would be dropped rather than stored as a note.
+    if (row.note !== null && !notes.has(row.taskId)) {
+      notes.set(row.taskId, row.note);
+    }
+  }
+
+  return notes;
 }
 
 function toEndedSessionDto(
@@ -580,9 +697,73 @@ async function readEndedSession(
   return toEndedSessionDto(
     session,
     session.endedAt,
-    taskRows.map((row) => toSessionTaskDto(row.task, row)),
+    taskRows.map((row) => toSessionTaskDto(row.task, row, null)),
     segments,
   );
+}
+
+/**
+ * This user's open session, or null when there is none — the read the timer
+ * screen rebuilds itself from after a refresh. The only read in this module
+ * that is not reached through a session id: "the open one" is the whole of the
+ * address, which is what makes a client able to resume without having kept the
+ * id anywhere.
+ *
+ * Four statements in one transaction, so the tasks, the running segment and the
+ * prior notes all belong to the session as it stood when its row was read.
+ * `readActiveSession` is deliberately not reused: it is the shape the start,
+ * switch and extend responses are built from, and those carry no `lastNote` —
+ * the lookup is this read's alone. The session row the probe needs is also
+ * already in hand here, where `readActiveSession` would re-read it by id.
+ *
+ * The notes come last: they are keyed by the task ids the second statement
+ * returned, so there is nothing to look up before it.
+ */
+export async function getActiveSession(
+  userId: string,
+  client: SessionClient = prisma,
+): Promise<ActiveSessionDto | null> {
+  return client.$transaction(async (tx) => {
+    const session = await tx.session.findFirst({
+      where: { userId, endedAt: null },
+      select: SESSION_SELECT,
+      // The documented concurrent-start race can leave two open sessions; this
+      // is the one read where "which one resumes" would otherwise be
+      // whatever order Postgres chose. Newest wins.
+      orderBy: { startedAt: "desc" },
+    });
+    // No open session is an answer and not a failure: the route turns it into a
+    // 204, and the client into "nothing is running".
+    if (session === null) {
+      return null;
+    }
+
+    const taskRows = await tx.sessionTask.findMany({
+      where: { sessionId: session.id, session: { userId } },
+      orderBy: SESSION_TASK_ORDER_BY,
+      select: SESSION_TASK_SELECT,
+    });
+
+    const openSegment = await tx.sessionSegment.findFirst({
+      where: { sessionId: session.id, endedAt: null, session: { userId } },
+      select: SEGMENT_SELECT,
+    });
+
+    const lastNotes = await readPriorNotes(
+      tx,
+      userId,
+      session.id,
+      taskRows.map((row) => row.taskId),
+    );
+
+    return toActiveSessionDto(
+      session,
+      taskRows.map((row) =>
+        toSessionTaskDto(row.task, row, lastNotes.get(row.taskId) ?? null),
+      ),
+      openSegment,
+    );
+  });
 }
 
 /**
@@ -676,7 +857,7 @@ export async function startSession(
         throw notFound();
       }
 
-      return toSessionTaskDto(task, UNRECORDED);
+      return toSessionTaskDto(task, UNRECORDED, null);
     });
 
     return toActiveSessionDto(session, tasks, segment);

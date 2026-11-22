@@ -1,5 +1,5 @@
-// Pomodoro sessions: start one, switch the task it is on, make a running one
-// longer, and end it. Same three steps
+// Pomodoro sessions: read the one that is running, start one, switch the task
+// it is on, make a running one longer, and end it. Same three steps
 // per handler as `routes/tasks.ts` and nothing else — read the validated input
 // through the validator that parsed it, call the service with the session's user
 // id, shape the response. No business logic, no query, no try/catch; Express 5
@@ -15,6 +15,7 @@ import { validate } from "../middleware/validate.js";
 import {
   endSession,
   extendSession,
+  getActiveSession,
   startSession,
   switchTask,
 } from "../services/sessions.js";
@@ -36,6 +37,27 @@ const validateEnd = validate(endSessionSchema);
 const validateSessionId = validate(sessionIdParamsSchema, "params");
 
 export const sessionsRouter = Router();
+
+// Declared ahead of every `/:id` route so none of them can claim `active` as an
+// id — Express matches in registration order, and a later `GET /:id` would
+// swallow this path.
+//
+// No validator: the request has no params, no body and no query. The only input
+// is the authenticated user, which the service reads the open session by.
+sessionsRouter.get("/active", async (req, res) => {
+  const session = await getActiveSession(userIdOf(req));
+
+  // 204 rather than a 200 with a null body or a 404: nothing is wrong with the
+  // request, there is simply no session running. The web client maps the 204 to
+  // `null` (see `apps/web/src/api/sessions.ts`, M4-T6), and a 404 would be
+  // indistinguishable from the route being gone.
+  if (session === null) {
+    res.status(204).end();
+    return;
+  }
+
+  res.json(session);
+});
 
 sessionsRouter.post("/", validateStart, async (req, res) => {
   const session = await startSession(userIdOf(req), validateStart.data(req));

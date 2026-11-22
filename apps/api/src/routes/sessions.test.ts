@@ -181,6 +181,22 @@ const NOTE_A = "Only got through the paring knives";
 const UNTRIMMED_NOTE_B = "  Shallots done, chives to go  ";
 const TRIMMED_NOTE_B = "Shallots done, chives to go";
 
+/**
+ * Two already-ended sessions of this user's, for the "where I left off" lookup
+ * the resume read makes: `LATER_SESSION_ID` ended a day after the other, so its
+ * note is the one a task worked in both must come back with.
+ */
+const EARLIER_SESSION_ID = "session-cuid-m4t5-earlier";
+const LATER_SESSION_ID = "session-cuid-m4t5-later";
+const EARLIER_ENDED_AT = new Date("2026-11-14T10:00:00.000Z");
+const LATER_ENDED_AT = new Date("2026-11-15T10:00:00.000Z");
+
+/** The notes those two sessions left behind, and one of another user's. */
+const EARLIER_NOTE = "Left off at the ten-inch chef's knife";
+const LATER_NOTE = "Chef's knife done, boning knife next";
+const EARLIER_NOTE_B = "Shallot skins everywhere";
+const FOREIGN_NOTE = "Another user's private note";
+
 const PLANNED_MIN = 50;
 const EXTENDED_MIN = 75;
 /**
@@ -282,8 +298,9 @@ interface SegmentRow {
 /**
  * The wire shape of one of the fixture tasks inside a running session —
  * spelled out from the fixture rather than derived from the service's mapper.
- * `outcome` and `note` are null for the life of a running session and
- * `lastNote` until M4-T5 fills it.
+ * `outcome` and `note` are null for the life of a running session, and
+ * `lastNote` is null in every response but the resume read's — it is the only
+ * one that looks a prior session's note up (see `resumedSessionTaskDto`).
  */
 function sessionTaskDto(id: string): SessionTaskDto {
   const task = taskRowOf(id);
@@ -310,6 +327,17 @@ function recordedSessionTaskDto(
   note: string | null = null,
 ): SessionTaskDto {
   return { ...sessionTaskDto(id), outcome, note };
+}
+
+/**
+ * The same task as the resume read reports it: still running — so `outcome` and
+ * `note` are null — with the note a *prior* ended session left on it.
+ */
+function resumedSessionTaskDto(
+  id: string,
+  lastNote: string | null,
+): SessionTaskDto {
+  return { ...sessionTaskDto(id), lastNote };
 }
 
 /** Which statement ran on which transaction client, with its arguments. */
@@ -561,6 +589,17 @@ function expectNothingOutsideTransaction(): void {
 }
 
 /**
+ * Whether a `sessionTask.findMany` is the resume read's prior-note lookup
+ * rather than a session's own task read. Both go through the one mocked method,
+ * and this is the only thing that tells them apart: the prior-note read names
+ * the set of task ids it is looking notes up for, while the session's own read
+ * names a single `sessionId` and no task at all.
+ */
+function isPriorNoteWhere(where: Record<string, unknown> | undefined): boolean {
+  return (where?.taskId as { in?: unknown } | undefined)?.in !== undefined;
+}
+
+/**
  * The user scope a recorded statement must carry. `Session` statements name
  * `userId` outright; the child tables have no such column, so theirs is the
  * `session: { userId }` relation plus the session id they were told to read.
@@ -569,7 +608,10 @@ function expectNothingOutsideTransaction(): void {
  */
 function expectScopedToUser(call: TxCall, sessionId: string): void {
   const { where, data } = call.args;
-  const relation = where?.session as { userId?: unknown } | undefined;
+  // `endedAt` rides on the relation of exactly one statement — the prior-note
+  // lookup, which reads only sessions that are over.
+  const relation = where?.session as
+    { userId?: unknown; endedAt?: unknown } | undefined;
 
   switch (call.method) {
     case "task.findMany":
@@ -594,8 +636,24 @@ function expectScopedToUser(call: TxCall, sessionId: string): void {
     // reason it is an `updateMany` and not an `update` on a segment id. The
     // end's three child writes (the outcome, the close, the split's delete) are
     // reached the same way and for the same reason.
-    case "sessionTask.findFirst":
+    // The resume read's prior-note lookup is the one statement in the module
+    // scoped *away* from a session id rather than to one: it reads this user's
+    // *other* sessions, so `sessionId` is a `not` and the relation is its only
+    // tie to the user — which is what keeps another user's notes out, since the
+    // task ids in the `in` came from a session and the rows matched against
+    // them did not.
     case "sessionTask.findMany":
+      expect(relation?.userId, call.method).toBe(USER_ID);
+      if (isPriorNoteWhere(where)) {
+        expect((where?.sessionId as { not?: unknown }).not, call.method).toBe(
+          sessionId,
+        );
+        expect(relation?.endedAt, call.method).toEqual({ not: null });
+      } else {
+        expect(where?.sessionId, call.method).toBe(sessionId);
+      }
+      break;
+    case "sessionTask.findFirst":
     case "sessionTask.updateMany":
     case "sessionSegment.findFirst":
     case "sessionSegment.findMany":
@@ -895,6 +953,143 @@ function armStoredSegments(initial: SegmentRow[]): SegmentRow[] {
   return stored;
 }
 
+/**
+ * A candidate "where I left off" note, with the facts about the session holding
+ * it that the prior-note `where` gates on. None of them reach the row the read
+ * returns — `SESSION_TASK_SELECT` has no `sessionId` and joins no session — so
+ * the fixture keeps them beside the note and the double below applies them the
+ * way Postgres would.
+ */
+interface PriorNoteFixture {
+  taskId: string;
+  note: string | null;
+  sessionId: string;
+  sessionUserId: string;
+  sessionEndedAt: Date | null;
+}
+
+/** A note left on `taskId` by `EARLIER_SESSION_ID`, unless overridden. */
+function priorNote(
+  taskId: string,
+  note: string | null,
+  overrides: Partial<PriorNoteFixture> = {},
+): PriorNoteFixture {
+  return {
+    taskId,
+    note,
+    sessionId: EARLIER_SESSION_ID,
+    sessionUserId: USER_ID,
+    sessionEndedAt: EARLIER_ENDED_AT,
+    ...overrides,
+  };
+}
+
+/** The `where` of the prior-note read, as the service spells it. */
+interface PriorNotesWhere {
+  taskId?: { in: string[] };
+  note?: { not: null };
+  sessionId?: { not: string };
+  session: { userId: string; endedAt?: { not: null } };
+}
+
+/** The `where` of a session's own task read. */
+interface SessionTasksWhere {
+  sessionId: string;
+  session: { userId: string };
+}
+
+/**
+ * Arms the four statements a resume read issues, from one fixture: the open
+ * session, the `SessionTask` rows it holds (in `SESSION_TASK_ORDER_BY` order,
+ * which is the order the ids are handed in), its open segment, and the pool of
+ * notes the "where I left off" lookup may draw from.
+ *
+ * Both `sessionTask.findMany` reads land on the one mocked method, told apart by
+ * `isPriorNoteWhere` — so a service that issued the prior-note read with the
+ * wrong `where`, or one per task, answers differently here rather than only
+ * failing an argument assertion.
+ *
+ * The prior-note double honours every gate the `where` carries (a note being
+ * present, the session being another one, ended, and this user's) and returns
+ * what survives newest-ended-session first — `NULLS FIRST`, as Postgres orders
+ * a `DESC` with no override. That is the order `PRIOR_NOTE_ORDER_BY` asks for,
+ * so the service's first-seen-per-task reduce is fed the order it will really
+ * see: a dropped gate puts the wrong row at the front instead of nowhere.
+ */
+function armActiveRead(options: {
+  taskIds?: string[];
+  priorNotes?: PriorNoteFixture[];
+  openSegment?: SegmentRow | null;
+}): void {
+  const taskIds = options.taskIds ?? SESSION_TASK_IDS;
+  const pool = options.priorNotes ?? [];
+  const openSegment =
+    options.openSegment === undefined
+      ? { id: SEGMENT_ID, taskId: TASK_A, startedAt: STARTED_AT, endedAt: null }
+      : options.openSegment;
+
+  db.txSessionFindFirst.mockImplementation(
+    ({ where }: { where: { userId: string; endedAt?: null } }) =>
+      Promise.resolve(where.userId === USER_ID ? sessionRow() : null),
+  );
+  db.txSessionTaskFindMany.mockImplementation(
+    ({ where }: { where: Record<string, unknown> }) => {
+      if (!isPriorNoteWhere(where)) {
+        const own = where as unknown as SessionTasksWhere;
+
+        return Promise.resolve(
+          own.session.userId === USER_ID && own.sessionId === SESSION_ID
+            ? taskIds.map(sessionTaskRow)
+            : [],
+        );
+      }
+
+      const prior = where as unknown as PriorNotesWhere;
+      const matched = pool.filter(
+        (entry) =>
+          (prior.taskId?.in ?? []).includes(entry.taskId) &&
+          entry.sessionUserId === prior.session.userId &&
+          (prior.note === undefined || entry.note !== null) &&
+          (prior.sessionId?.not === undefined ||
+            entry.sessionId !== prior.sessionId.not) &&
+          (prior.session.endedAt === undefined ||
+            entry.sessionEndedAt !== null),
+      );
+
+      return Promise.resolve(
+        [...matched]
+          .sort(
+            (left, right) =>
+              (right.sessionEndedAt?.getTime() ?? Number.POSITIVE_INFINITY) -
+              (left.sessionEndedAt?.getTime() ?? Number.POSITIVE_INFINITY),
+          )
+          // The outcome is deliberately not null: it belongs to the *prior*
+          // session, and only the note may cross into this response — a mapper
+          // reading `outcome` off this row would show up as a `PARTIAL` on a
+          // running task.
+          .map((entry) => ({
+            taskId: entry.taskId,
+            outcome: "PARTIAL" as TaskOutcome,
+            note: entry.note,
+            task: taskRowOf(entry.taskId),
+          })),
+      );
+    },
+  );
+  db.txSessionSegmentFindFirst.mockImplementation(
+    ({
+      where,
+    }: {
+      where: { sessionId: string; endedAt: null; session: { userId: string } };
+    }) =>
+      Promise.resolve(
+        where.session.userId === USER_ID && where.sessionId === SESSION_ID
+          ? openSegment
+          : null,
+      ),
+  );
+}
+
 /** Set while the Google strategy double is installed; see `afterEach`. */
 let stubInstalled = false;
 
@@ -1097,6 +1292,405 @@ describe("the sessions router", () => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
+  });
+
+  describe("reading the active session", () => {
+    /** The route under test: no id, because "the open one" is the address. */
+    const ACTIVE_PATH = "/api/sessions/active";
+
+    /** The statements of one resume read, in the order the service issues them. */
+    const RESUME_STATEMENTS: TxMethod[] = [
+      "session.findFirst",
+      "sessionTask.findMany",
+      "sessionSegment.findFirst",
+      "sessionTask.findMany",
+    ];
+
+    /** The recorded `sessionTask.findMany` calls — at most two, ever. */
+    function taskReads(): TxCall[] {
+      return txCalls.filter((call) => call.method === "sessionTask.findMany");
+    }
+
+    it("answers the open session with everything the timer rebuilds from", async () => {
+      const { app, cookie } = await signedInApp();
+      armActiveRead({
+        taskIds: [TASK_A, TASK_B],
+        priorNotes: [
+          priorNote(TASK_A, LATER_NOTE, {
+            sessionId: LATER_SESSION_ID,
+            sessionEndedAt: LATER_ENDED_AT,
+          }),
+          priorNote(TASK_B, EARLIER_NOTE_B),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      // Spelled out rather than built from the DTO helpers: this is the wire
+      // contract a refreshed timer rebuilds itself from — the server's
+      // `startedAt` and `plannedMin` for the countdown, the tasks for the
+      // switcher, the running segment for the clock, and each task's prior note.
+      expect(response.body).toEqual({
+        id: SESSION_ID,
+        plannedMin: PLANNED_MIN,
+        startedAt: STARTED_ISO,
+        tasks: [
+          {
+            taskId: TASK_A,
+            title: "Sharpen the knives",
+            project: "mise",
+            estimateMin: 30,
+            priority: 2,
+            outcome: null,
+            note: null,
+            lastNote: LATER_NOTE,
+          },
+          {
+            taskId: TASK_B,
+            title: "Dice the shallots",
+            project: null,
+            estimateMin: null,
+            priority: 1,
+            outcome: null,
+            note: null,
+            lastNote: EARLIER_NOTE_B,
+          },
+        ],
+        openSegment: {
+          id: SEGMENT_ID,
+          taskId: TASK_A,
+          startedAt: STARTED_ISO,
+          endedAt: null,
+        },
+      } satisfies ActiveSessionDto);
+
+      // The session probe addresses the open session by the user and the gate,
+      // never by an id the client kept.
+      expect(
+        nthArg<{ where: Record<string, unknown> }>(db.txSessionFindFirst, 0)
+          .where,
+      ).toEqual({ userId: USER_ID, endedAt: null });
+
+      // Four statements on one transaction client, so the tasks, the running
+      // segment and the notes all describe the session as its row was read.
+      expect(txCalls.map((call) => call.method)).toEqual(RESUME_STATEMENTS);
+      expect(new Set(txCalls.map((call) => call.tx)).size).toBe(1);
+      // Two transactions in all — the day rollover opens its own above the
+      // router.
+      expect(db.transaction).toHaveBeenCalledTimes(2);
+      expectNothingOutsideTransaction();
+      // A read is a read: resuming a session writes nothing at all.
+      expectNoWrite();
+
+      const prior = nthArg<{
+        where: Record<string, unknown>;
+        orderBy: unknown;
+        select: Record<string, unknown>;
+      }>(db.txSessionTaskFindMany, 1);
+      // Every clause of the lookup, spelled out: the task ids of this session,
+      // only rows that actually hold a note, never this session's own row, and
+      // only ended sessions of this user's.
+      expect(prior.where).toEqual({
+        taskId: { in: [TASK_A, TASK_B] },
+        note: { not: null },
+        sessionId: { not: SESSION_ID },
+        session: { userId: USER_ID, endedAt: { not: null } },
+      });
+      // Newest ended session first — which is what makes "first row seen per
+      // task" mean "most recent note" — with the two tiebreaks that keep a
+      // re-read of sessions stamped in the same millisecond stable.
+      expect(prior.orderBy).toEqual([
+        { session: { endedAt: "desc" } },
+        { createdAt: "desc" },
+        { sessionId: "desc" },
+      ]);
+      expect(Object.keys(prior.select).sort()).toEqual([
+        "note",
+        "outcome",
+        "task",
+        "taskId",
+      ]);
+    });
+
+    it("answers 204 with an empty body when no session is open", async () => {
+      const { app, cookie } = await signedInApp();
+      // The suite's default: the open-session probe finds nothing.
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      // Not a 404 and not a 200 with a null body: nothing is wrong with the
+      // request, there is simply no session running — and the body is empty, so
+      // a client cannot mistake a literal `null` for a session.
+      expect(response.status).toBe(204);
+      expect(response.text).toBe("");
+      expect(response.body).toEqual({});
+
+      // And the probe is the whole read: no tasks, no segment, no notes.
+      expect(txCalls.map((call) => call.method)).toEqual(["session.findFirst"]);
+      expect(db.txSessionTaskFindMany).not.toHaveBeenCalled();
+      expect(db.txSessionSegmentFindFirst).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("answers 204 when every session of this user's has already ended", async () => {
+      const { app, cookie } = await signedInApp();
+      // A real session of this user's, but a finished one. The store honours
+      // the `endedAt: null` gate the probe carries, so "has a history" and "has
+      // something running" cannot be confused.
+      armStoredSession(sessionRow({ endedAt: ENDED_AT }));
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(204);
+      expect(response.text).toBe("");
+      expect(
+        nthArg<{ where: Record<string, unknown> }>(db.txSessionFindFirst, 0)
+          .where,
+      ).toEqual({ userId: USER_ID, endedAt: null });
+      expect(txCalls.map((call) => call.method)).toEqual(["session.findFirst"]);
+      expectNoWrite();
+    });
+
+    it("quotes the note of the most recent prior ended session", async () => {
+      const { app, cookie } = await signedInApp();
+      // The same task was worked in two earlier sessions and noted in both.
+      armActiveRead({
+        taskIds: [TASK_A],
+        priorNotes: [
+          priorNote(TASK_A, EARLIER_NOTE),
+          priorNote(TASK_A, LATER_NOTE, {
+            sessionId: LATER_SESSION_ID,
+            sessionEndedAt: LATER_ENDED_AT,
+          }),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      const body = response.body as ActiveSessionDto;
+      expect(body.tasks).toEqual([resumedSessionTaskDto(TASK_A, LATER_NOTE)]);
+      // Not merely "a note": the older one is nowhere in the response, so a
+      // reduce that kept the last row seen instead of the first would fail here
+      // rather than quietly showing yesterday's line.
+      expect(response.text).not.toContain(EARLIER_NOTE);
+    });
+
+    it("reports lastNote null for a task no prior session noted", async () => {
+      const { app, cookie } = await signedInApp();
+      // `TASK_A` has a note behind it, `TASK_B` has never been in an ended
+      // session — so one task with a note cannot stand in for the other.
+      armActiveRead({
+        taskIds: [TASK_A, TASK_B],
+        priorNotes: [priorNote(TASK_A, EARLIER_NOTE)],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_A, EARLIER_NOTE),
+        resumedSessionTaskDto(TASK_B, null),
+      ]);
+      // The lookup still asked about both ids: a task with no note is absent
+      // from the answer, not left out of the question.
+      expect(
+        nthArg<{ where: { taskId: { in: string[] } } }>(
+          db.txSessionTaskFindMany,
+          1,
+        ).where.taskId.in,
+      ).toEqual([TASK_A, TASK_B]);
+    });
+
+    it("ignores a note held by a session that has not ended", async () => {
+      const { app, cookie } = await signedInApp();
+      // A second session of this user's that is still open would sort *first*
+      // under `endedAt desc` (Postgres puts nulls first), so the `endedAt: {
+      // not: null }` gate is the only thing keeping its note out of the answer.
+      armActiveRead({
+        taskIds: [TASK_A],
+        priorNotes: [
+          priorNote(TASK_A, "Half-written, session still running", {
+            sessionId: LATER_SESSION_ID,
+            sessionEndedAt: null,
+          }),
+          priorNote(TASK_A, EARLIER_NOTE),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_A, EARLIER_NOTE),
+      ]);
+      expect(response.text).not.toContain("session still running");
+    });
+
+    it("does not quote a note recorded against the session being read", async () => {
+      const { app, cookie } = await signedInApp();
+      // `sessionId: { not: … }` is what keeps a session from quoting itself —
+      // otherwise a session read after its own end would show its own note as
+      // the place the user left off.
+      armActiveRead({
+        taskIds: [TASK_A],
+        priorNotes: [
+          priorNote(TASK_A, "This very session's note", {
+            sessionId: SESSION_ID,
+            sessionEndedAt: ENDED_AT,
+          }),
+          priorNote(TASK_A, EARLIER_NOTE),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_A, EARLIER_NOTE),
+      ]);
+      expect(response.text).not.toContain("This very session's note");
+    });
+
+    it("keeps an older note when the latest session recorded none", async () => {
+      const { app, cookie } = await signedInApp();
+      // The question is "what did I last write down about this task", not "what
+      // happened in my last session": a later session that ended with no note
+      // leaves the older note standing.
+      armActiveRead({
+        taskIds: [TASK_B],
+        priorNotes: [
+          priorNote(TASK_B, null, {
+            sessionId: LATER_SESSION_ID,
+            sessionEndedAt: LATER_ENDED_AT,
+          }),
+          priorNote(TASK_B, EARLIER_NOTE_B),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_B, EARLIER_NOTE_B),
+      ]);
+    });
+
+    it("reads every task's prior note in one statement, not one per task", async () => {
+      const { app, cookie } = await signedInApp();
+      // Three tasks, two of them with notes: a service that looked notes up
+      // per task would issue three statements instead of one and still produce
+      // this body, so the call count is asserted beside it.
+      armActiveRead({
+        taskIds: [TASK_A, TASK_B, TASK_C],
+        priorNotes: [
+          priorNote(TASK_A, LATER_NOTE, {
+            sessionId: LATER_SESSION_ID,
+            sessionEndedAt: LATER_ENDED_AT,
+          }),
+          priorNote(TASK_C, EARLIER_NOTE),
+        ],
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_A, LATER_NOTE),
+        resumedSessionTaskDto(TASK_B, null),
+        resumedSessionTaskDto(TASK_C, EARLIER_NOTE),
+      ]);
+
+      // Two task reads in the whole transaction — the session's own rows, then
+      // the one batched note lookup over all three ids — and four statements in
+      // all however many tasks the session holds.
+      expect(taskReads()).toHaveLength(2);
+      expect(db.txSessionTaskFindMany).toHaveBeenCalledTimes(2);
+      expect(txCalls.map((call) => call.method)).toEqual(RESUME_STATEMENTS);
+      expect(
+        nthArg<{ where: { taskId: { in: string[] } } }>(
+          db.txSessionTaskFindMany,
+          1,
+        ).where.taskId.in,
+      ).toEqual([TASK_A, TASK_B, TASK_C]);
+    });
+
+    it("skips the note lookup for a session that holds no tasks", async () => {
+      const { app, cookie } = await signedInApp();
+      // Not a state this module writes, but `taskId: { in: [] }` would be a
+      // statement that cannot match a row — so it is not issued at all.
+      armActiveRead({ taskIds: [] });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect((response.body as ActiveSessionDto).tasks).toEqual([]);
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+        "sessionSegment.findFirst",
+      ]);
+      expect(taskReads()).toHaveLength(1);
+      expect(isPriorNoteWhere(taskReads()[0]?.args.where)).toBe(false);
+    });
+
+    it("reports a null openSegment when nothing is on the clock", async () => {
+      const { app, cookie } = await signedInApp();
+      // The window between an end closing the last segment and the session
+      // leaving "active": the session is still readable, with no clock running.
+      armActiveRead({
+        taskIds: [TASK_A],
+        priorNotes: [priorNote(TASK_A, EARLIER_NOTE)],
+        openSegment: null,
+      });
+
+      const response = await request(app)
+        .get(ACTIVE_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual({
+        id: SESSION_ID,
+        plannedMin: PLANNED_MIN,
+        startedAt: STARTED_ISO,
+        tasks: [resumedSessionTaskDto(TASK_A, EARLIER_NOTE)],
+        openSegment: null,
+      } satisfies ActiveSessionDto);
+      // The missing segment does not cost the notes: all four statements ran.
+      expect(txCalls.map((call) => call.method)).toEqual(RESUME_STATEMENTS);
+      expect(
+        nthArg<{ where: Record<string, unknown> }>(
+          db.txSessionSegmentFindFirst,
+          0,
+        ).where,
+      ).toEqual({
+        sessionId: SESSION_ID,
+        endedAt: null,
+        session: { userId: USER_ID },
+      });
+    });
   });
 
   describe("starting a session", () => {
@@ -3278,6 +3872,68 @@ describe("the sessions router", () => {
       expectNoWrite();
     });
 
+    it("never quotes another user's note as where this user left off", async () => {
+      const { app, cookie } = await signedInApp();
+      // A note another user wrote against the same task id, in a session of
+      // theirs that is properly ended — the one row the lookup's relation scope
+      // is the only thing standing between. The double answers the `where` it is
+      // given, so a lookup scoped by `taskId` alone would leak it here.
+      armActiveRead({
+        taskIds: [TASK_A],
+        priorNotes: [
+          priorNote(TASK_A, FOREIGN_NOTE, {
+            sessionId: OTHER_SESSION_ID,
+            sessionUserId: OTHER_USER_ID,
+            sessionEndedAt: LATER_ENDED_AT,
+          }),
+        ],
+      });
+
+      const response = await request(app)
+        .get("/api/sessions/active")
+        .set("Cookie", cookie)
+        .expect(200);
+
+      expect((response.body as ActiveSessionDto).tasks).toEqual([
+        resumedSessionTaskDto(TASK_A, null),
+      ]);
+      expect(response.text).not.toContain(FOREIGN_NOTE);
+      // And the scope is on the relation, which is this model's only route to a
+      // user: `SessionTask` has no `userId` column of its own.
+      expect(
+        nthArg<{ where: { session: unknown } }>(db.txSessionTaskFindMany, 1)
+          .where.session,
+      ).toEqual({ userId: USER_ID, endedAt: { not: null } });
+    });
+
+    it("scopes every statement of an active-session read to the signed-in user", async () => {
+      const { app, cookie } = await signedInApp();
+      armActiveRead({
+        taskIds: [TASK_A, TASK_B],
+        priorNotes: [priorNote(TASK_A, EARLIER_NOTE)],
+      });
+
+      await request(app)
+        .get("/api/sessions/active")
+        .set("Cookie", cookie)
+        .expect(200);
+
+      // Four statements, including the prior-note lookup — the one statement
+      // scoped away from the session id rather than to it, which the sweep
+      // covers through `isPriorNoteWhere`.
+      expect(txCalls).toHaveLength(4);
+      for (const call of txCalls) {
+        expectScopedToUser(call, SESSION_ID);
+      }
+      expect(
+        txCalls.filter(
+          (call) =>
+            call.method === "sessionTask.findMany" &&
+            isPriorNoteWhere(call.args.where),
+        ),
+      ).toHaveLength(1);
+    });
+
     it("scopes every statement of a start to the signed-in user", async () => {
       const { app, cookie } = await signedInApp();
       // This user's fixture session is still running, which would (rightly)
@@ -3391,6 +4047,18 @@ describe("the sessions router", () => {
   });
 
   describe("the auth gate", () => {
+    it("refuses an unauthenticated active-session read before any service code runs", async () => {
+      const response = await request(buildApp()).get("/api/sessions/active");
+
+      // A 401 and not the 204 of "nothing running": the signed-out answer must
+      // not read like an empty day.
+      expect(response.status).toBe(401);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      expect(response.body).toEqual({ error: "Unauthorized" });
+      expect(db.findUnique).not.toHaveBeenCalled();
+      expectNoSessionQuery();
+    });
+
     it("refuses an unauthenticated start before any service code runs", async () => {
       const response = await request(buildApp())
         .post("/api/sessions")
