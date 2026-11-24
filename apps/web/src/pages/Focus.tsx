@@ -1,0 +1,772 @@
+import type {
+  ActiveSessionDto,
+  SessionTaskDto,
+  Task,
+  TaskStatus,
+} from "@mise/shared";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+
+import { ApiRequestError } from "../api/client";
+import {
+  extendSession,
+  getActiveSession,
+  startSession,
+  switchTask,
+} from "../api/sessions";
+import { listTasks } from "../api/tasks";
+import { Timer } from "../components/Timer";
+
+interface FocusProps {
+  /**
+   * The shell's copy of the open session, read once on its mount. Non-null is
+   * this screen's initial data — the user clicked through to a session the
+   * shell already fetched, so there is nothing to fetch again.
+   */
+  session: ActiveSessionDto | null;
+  /**
+   * Every session value this screen learns goes back up, so the shell's nav
+   * dot describes the same session the screen is showing.
+   */
+  onSessionChange: (session: ActiveSessionDto | null) => void;
+  /**
+   * The finish flow, which M4-T7 fills in. Until then the End button is
+   * disabled and this is never called; it exists so landing that dialog is a
+   * wiring change here rather than a new prop through the shell.
+   */
+  onEnd?: () => void;
+}
+
+/**
+ * The four states of this screen: the `/active` read, its failure, and the two
+ * screens the answer picks between — no session to run (`setup`) or one
+ * already running (`active`).
+ */
+type LoadState =
+  | { status: "loading" }
+  | { status: "failed" }
+  | { status: "setup"; tasks: Task[] }
+  | { status: "active"; session: ActiveSessionDto };
+
+/** Which of the three session mutations is unanswered — only ever one. */
+type Pending = "start" | "switch" | "extend";
+
+const LOAD_FAILED = "Couldn't load your session. Please reload the page.";
+const START_FAILED = "Couldn't start the session. Please try again.";
+const SWITCH_FAILED = "Couldn't switch tasks. Please try again.";
+const EXTEND_FAILED = "Couldn't add the time. Please try again.";
+const RATE_LIMITED =
+  "Too many requests right now — give it a moment and try again.";
+const NO_TASKS_PICKED = "Pick at least one task to work through.";
+const NOTHING_OPEN = "Nothing open to work on — add a task on Today first.";
+/** Mentions no dialog by name: M4-T7 is what replaces this line. */
+const END_HINT = "Wrapping up with outcomes and notes is coming next.";
+
+/**
+ * The server's own ceiling on `plannedMin`, mirrored from
+ * `apps/api/src/routes/sessions.schema.ts` so a start or an extend that cannot
+ * be accepted is refused here instead of making the round trip.
+ */
+const PLANNED_MIN_MAX = 600;
+const PLANNED_MIN_MIN = 1;
+const INVALID_MINUTES = `Enter a whole number of minutes between ${String(PLANNED_MIN_MIN)} and ${String(PLANNED_MIN_MAX)}.`;
+
+/**
+ * The server's own ceiling on tasks in one session, mirrored from
+ * `SESSION_TASKS_MAX` in `apps/api/src/routes/sessions.schema.ts`: the picker
+ * stops there rather than letting a start be refused with the schema's own
+ * wording.
+ */
+const SESSION_TASKS_MAX = 20;
+const PICK_LIMIT = `That's all ${String(SESSION_TASKS_MAX)} tasks one session can hold.`;
+
+/** The spec's three lengths; the minutes field below is the custom option. */
+const DURATION_PRESETS = [25, 50, 90] as const;
+
+/** What the extend buttons add to the session's current total. */
+const EXTEND_STEPS = [10, 25] as const;
+
+/**
+ * The statuses worth working through: a done or dropped task is not what a
+ * session is for, and the picker filters the one `GET /api/tasks` read rather
+ * than making one request per status.
+ */
+const OPEN_STATUSES: readonly TaskStatus[] = ["TODO", "IN_PROGRESS"];
+
+const PICK_ROW_CLASSES =
+  "flex w-full items-start gap-3 px-4 py-3 text-left hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent";
+const PRESET_BUTTON_CLASSES =
+  "rounded-md border px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60";
+/** `aria-pressed` names the chosen length; this is the matching styling. */
+const PRESET_CHOSEN_CLASSES = `${PRESET_BUTTON_CLASSES} border-slate-900 bg-slate-900 text-white`;
+const PRESET_OTHER_CLASSES = `${PRESET_BUTTON_CLASSES} border-slate-400 bg-white text-slate-700 hover:bg-slate-50 disabled:hover:bg-white`;
+const ACTION_BUTTON_CLASSES =
+  "rounded-md border border-slate-400 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-white";
+const SESSION_ROW_CLASSES =
+  "block w-full px-4 py-3 text-left hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
+const ALERT_CLASSES =
+  "rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900";
+
+/**
+ * Both row buttons below carry an explicit label rather than leaning on their
+ * content: the accessible name of nested elements is the concatenation of
+ * their trimmed text, so "Write spec" beside "Acme" beside "30 min" reads as
+ * one run-together word. The label repeats the row's visible facts in the same
+ * words and order, so it never diverges from what is on screen (WCAG 2.5.3).
+ */
+function pickLabel(task: Task, order: number, pickedCount: number): string {
+  const parts = [task.title];
+  if (task.project !== null) {
+    parts.push(task.project);
+  }
+  if (task.estimateMin !== null) {
+    parts.push(`${String(task.estimateMin)} min`);
+  }
+  if (task.status === "IN_PROGRESS") {
+    parts.push("In progress");
+  }
+  if (order > 0) {
+    parts.push(`picked ${String(order)} of ${String(pickedCount)}`);
+  }
+  return parts.join(", ");
+}
+
+function sessionRowLabel(task: SessionTaskDto, isActive: boolean): string {
+  const parts = [task.title];
+  if (isActive) {
+    parts.push("Working on this now");
+  }
+  if (task.project !== null) {
+    parts.push(task.project);
+  }
+  if (task.estimateMin !== null) {
+    parts.push(`${String(task.estimateMin)} min`);
+  }
+  if (task.lastNote !== null) {
+    parts.push(`Where you left off: ${task.lastNote}`);
+  }
+  return parts.join(", ");
+}
+
+/**
+ * The same split as `mutationErrorCopy` in `Tasks.tsx`: a 429 gets its own
+ * line because waiting fixes it, a 400's field message is shown as-is because
+ * it names what the user can correct, and everything else is the
+ * action-specific fallback.
+ */
+function mutationErrorCopy(error: unknown, fallback: string): string {
+  if (error instanceof ApiRequestError) {
+    if (error.status === 429) {
+      return RATE_LIMITED;
+    }
+    const field = Object.values(error.body.fields ?? {})[0];
+    if (field !== undefined) {
+      return field;
+    }
+  }
+
+  return fallback;
+}
+
+export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
+  const [load, setLoad] = useState<LoadState>(() =>
+    session === null ? { status: "loading" } : { status: "active", session },
+  );
+  // The picker's chosen ids, in the order they were tapped: that order is what
+  // the start payload carries, and its first entry is the session's first
+  // segment.
+  const [picked, setPicked] = useState<string[]>([]);
+  const [minutes, setMinutes] = useState(String(DURATION_PRESETS[0]));
+  const [minutesError, setMinutesError] = useState<string | null>(null);
+  // One mutation at a time, across all three: each answers with the whole
+  // session, so two in flight means the later response overwrites what the
+  // earlier one established — an extend computed from the pre-switch segment
+  // snaps the highlight back, and a switch landing after an extend loses the
+  // new `plannedMin`, which the next extend is then refused for.
+  const [pending, setPending] = useState<Pending | null>(null);
+  // The task a switch is in flight for: the optimistic highlight. The guard
+  // above is what makes a second tap a no-op while the first is unanswered.
+  const [switchingTo, setSwitchingTo] = useState<string | null>(null);
+  // One message slot for whichever request failed last; each new one clears it
+  // so the copy always describes the latest attempt.
+  const [mutationError, setMutationError] = useState<string | null>(null);
+  const fieldId = useId();
+  // The prop as it stood on the first render, so the mount effect below can
+  // skip its fetch without taking a changing prop as a dependency.
+  const initialSession = useRef(session);
+  const sessionRef = useRef<HTMLElement>(null);
+  // Which screen the user was last shown, so focus only follows the
+  // setup-to-active handoff below.
+  const shownStatus = useRef<LoadState["status"]>(load.status);
+
+  useEffect(() => {
+    if (initialSession.current !== null) {
+      return;
+    }
+
+    let active = true;
+
+    void (async () => {
+      try {
+        const open = await getActiveSession();
+        if (!active) {
+          return;
+        }
+        if (open !== null) {
+          setLoad({ status: "active", session: open });
+          return;
+        }
+
+        // Only reached with no session to resume: the picker is the screen, so
+        // its tasks are part of this load rather than a second spinner.
+        const tasks = await listTasks();
+        if (active) {
+          setLoad({
+            status: "setup",
+            tasks: tasks.filter((task) => OPEN_STATUSES.includes(task.status)),
+          });
+        }
+      } catch {
+        if (active) {
+          setLoad({ status: "failed" });
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const openSession = load.status === "active" ? load.session : null;
+  const starting = pending === "start";
+
+  /**
+   * One place that reports upward, rather than a call beside every `setLoad`:
+   * a start, a switch, an extend and the mount read all land in `load`, so
+   * syncing from it cannot miss one. The shell's setter is `useState`'s, so a
+   * repeat of the same value re-renders nothing.
+   */
+  useEffect(() => {
+    onSessionChange(openSession);
+  }, [openSession, onSessionChange]);
+
+  useEffect(() => {
+    // A start unmounts the form the user was working in, which would drop
+    // keyboard and screen-reader focus to `body`: it follows the handoff onto
+    // the running session instead, as focus follows a view change in `App`.
+    // Only on that transition — a session already open on arrival is the
+    // screen the user asked for, not a change to move focus for.
+    const previous = shownStatus.current;
+    shownStatus.current = load.status;
+
+    if (previous === "setup" && load.status === "active") {
+      sessionRef.current?.focus();
+    }
+  }, [load.status]);
+
+  const togglePick = (taskId: string) => {
+    setMutationError(null);
+    setPicked((current) => {
+      if (current.includes(taskId)) {
+        return current.filter((id) => id !== taskId);
+      }
+
+      // The unpicked rows are disabled at the ceiling; this is the backstop.
+      return current.length >= SESSION_TASKS_MAX
+        ? current
+        : [...current, taskId];
+    });
+  };
+
+  const handleStart = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (pending !== null) {
+      return;
+    }
+
+    // Every submit speaks for itself: both message slots are cleared before
+    // any validation can return early.
+    setMutationError(null);
+    setMinutesError(null);
+
+    if (picked.length === 0) {
+      setMutationError(NO_TASKS_PICKED);
+      return;
+    }
+
+    // The field's own `min`/`max`/`step` already stop a browser from
+    // submitting most bad values — this is the backstop that catches what they
+    // don't (an empty field, a browser falling back to a plain text input), so
+    // a refusable `plannedMin` never reaches the route.
+    const plannedMin = Number(minutes);
+    if (
+      !Number.isInteger(plannedMin) ||
+      plannedMin < PLANNED_MIN_MIN ||
+      plannedMin > PLANNED_MIN_MAX
+    ) {
+      setMinutesError(INVALID_MINUTES);
+      return;
+    }
+
+    setPending("start");
+
+    void (async () => {
+      try {
+        let open: ActiveSessionDto;
+        try {
+          const started = await startSession({ plannedMin, taskIds: picked });
+          // The start response carries `lastNote: null` for every task — the
+          // carry note is read on `/active` — so the screen the user lands on
+          // is the re-read, not the response. A re-read that fails or finds
+          // nothing falls back to the response: the session did start, and
+          // dropping it would leave the screen lying about that.
+          open = (await getActiveSession().catch(() => null)) ?? started;
+        } catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 409) {
+            throw error;
+          }
+          // A session is already open (another tab, a screen left behind).
+          // That session is the truth, so land on it rather than report a
+          // conflict the user cannot act on.
+          const existing = await getActiveSession();
+          if (existing === null) {
+            throw error;
+          }
+          open = existing;
+        }
+
+        setLoad({ status: "active", session: open });
+      } catch (error: unknown) {
+        setMutationError(mutationErrorCopy(error, START_FAILED));
+      } finally {
+        setPending(null);
+      }
+    })();
+  };
+
+  const handleSwitch = (
+    current: ActiveSessionDto,
+    taskId: string,
+    activeTaskId: string | null,
+  ) => {
+    // The server treats a switch to the open task as a no-op, so the tap never
+    // leaves the client.
+    if (pending !== null || taskId === activeTaskId) {
+      return;
+    }
+
+    setMutationError(null);
+    setPending("switch");
+    // The highlight moves now; `switchingTo` overrides the DTO's own answer
+    // until the response replaces it. Clearing it is the rollback — the
+    // session state it covers is untouched until the switch lands.
+    setSwitchingTo(taskId);
+
+    void switchTask(current.id, { taskId })
+      .then((updated) => {
+        setLoad({ status: "active", session: updated });
+      })
+      .catch((error: unknown) => {
+        setMutationError(mutationErrorCopy(error, SWITCH_FAILED));
+      })
+      .finally(() => {
+        setSwitchingTo(null);
+        setPending(null);
+      });
+  };
+
+  const handleExtend = (current: ActiveSessionDto, added: number) => {
+    // The route takes the new total, not the increment, so a retry cannot
+    // stack a second extension.
+    const plannedMin = current.plannedMin + added;
+    if (pending !== null || plannedMin > PLANNED_MIN_MAX) {
+      return;
+    }
+
+    setMutationError(null);
+    setPending("extend");
+
+    void extendSession(current.id, { plannedMin })
+      .then((updated) => {
+        setLoad({ status: "active", session: updated });
+      })
+      .catch((error: unknown) => {
+        setMutationError(mutationErrorCopy(error, EXTEND_FAILED));
+      })
+      .finally(() => {
+        setPending(null);
+      });
+  };
+
+  /**
+   * Which task the clock is on: the pending tap first, then the server's open
+   * segment, and the session's first task as the last resort — `openSegment`
+   * is reachable as `null` in the window around an end request, and a session
+   * with no highlight at all would be worse than naming its first task.
+   */
+  const activeTaskId =
+    openSession === null
+      ? null
+      : (switchingTo ??
+        openSession.openSegment?.taskId ??
+        openSession.tasks[0]?.taskId ??
+        null);
+
+  const firstPickedTitle =
+    load.status === "setup"
+      ? load.tasks.find((task) => task.id === picked[0])?.title
+      : undefined;
+  const atPickLimit = picked.length >= SESSION_TASKS_MAX;
+
+  return (
+    <div className="mx-auto max-w-3xl">
+      <h2 className="text-lg font-semibold text-slate-900">Focus</h2>
+      <p className="mt-1 text-sm text-slate-600">
+        One clock, the tasks you picked, and where you left off.
+      </p>
+
+      {load.status === "loading" ? (
+        <div role="status" className="mt-6 flex items-center gap-3">
+          <span
+            aria-hidden="true"
+            // `motion-reduce:animate-none` leaves the ring itself visible, so
+            // the indicator still reads as "busy" without the rotation.
+            className="size-5 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700 motion-reduce:animate-none"
+          />
+          <span className="sr-only">Loading your session…</span>
+        </div>
+      ) : null}
+
+      {load.status === "failed" ? (
+        <p role="alert" className={`mt-6 ${ALERT_CLASSES}`}>
+          {LOAD_FAILED}
+        </p>
+      ) : null}
+
+      {load.status === "setup" ? (
+        <form onSubmit={handleStart} className="mt-6">
+          <section
+            aria-labelledby={`${fieldId}-tasks`}
+            className="rounded-md border border-slate-200 bg-white p-4"
+          >
+            <h3
+              id={`${fieldId}-tasks`}
+              className="text-sm font-semibold text-slate-900"
+            >
+              Tasks for this session
+            </h3>
+            <p className="mt-1 text-xs text-slate-600">
+              Pick them in the order you want to work through them — the first
+              one is where the clock starts.
+            </p>
+
+            {load.tasks.length === 0 ? (
+              <p className="mt-3 text-sm text-slate-500">{NOTHING_OPEN}</p>
+            ) : (
+              <ul className="mt-3 divide-y divide-slate-100 rounded-md border border-slate-200">
+                {load.tasks.map((task) => {
+                  const order = picked.indexOf(task.id) + 1;
+                  const isPicked = order > 0;
+                  return (
+                    <li key={task.id}>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          togglePick(task.id);
+                        }}
+                        // Nothing more to pick at the server's ceiling: the
+                        // picked rows stay live, so unpicking one is how you
+                        // make room.
+                        disabled={starting || (atPickLimit && !isPicked)}
+                        aria-pressed={isPicked}
+                        aria-label={pickLabel(task, order, picked.length)}
+                        className={PICK_ROW_CLASSES}
+                      >
+                        {/* The badge is the pick order for the eye; the words
+                            of it are in the label above, which is also what
+                            keeps the row's facts from running together into
+                            one unreadable name. */}
+                        <span
+                          aria-hidden="true"
+                          className={
+                            isPicked
+                              ? "mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full bg-slate-900 text-xs font-semibold text-white"
+                              : "mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-full border border-slate-300 text-xs text-slate-600"
+                          }
+                        >
+                          {isPicked ? order : "+"}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-sm text-slate-900">
+                            {task.title}
+                          </span>
+                          <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+                            {task.project !== null ? (
+                              <span>{task.project}</span>
+                            ) : null}
+                            {task.estimateMin !== null ? (
+                              <span>{task.estimateMin} min</span>
+                            ) : null}
+                            {task.status === "IN_PROGRESS" ? (
+                              <span>In progress</span>
+                            ) : null}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+
+            {/* Rendered unconditionally so the live region exists before it
+                has anything to announce. */}
+            <p role="status" className="mt-3 text-xs text-slate-600">
+              {picked.length === 0 || firstPickedTitle === undefined
+                ? "No tasks picked yet."
+                : `${String(picked.length)} picked — starting with “${firstPickedTitle}”.`}
+              {/* Why the remaining rows went dead, in the line that is
+                  already announcing the count. */}
+              {atPickLimit ? ` ${PICK_LIMIT}` : null}
+            </p>
+          </section>
+
+          <section
+            aria-labelledby={`${fieldId}-length`}
+            className="mt-4 rounded-md border border-slate-200 bg-white p-4"
+          >
+            <h3
+              id={`${fieldId}-length`}
+              className="text-sm font-semibold text-slate-900"
+            >
+              Session length
+            </h3>
+
+            <div className="mt-2 flex flex-wrap gap-2">
+              {DURATION_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    setMinutes(String(preset));
+                    setMinutesError(null);
+                  }}
+                  disabled={starting}
+                  // The presets fill the field below rather than holding a
+                  // value of their own, so there is one planned length on this
+                  // form and `aria-pressed` reads off it.
+                  aria-pressed={minutes === String(preset)}
+                  className={
+                    minutes === String(preset)
+                      ? PRESET_CHOSEN_CLASSES
+                      : PRESET_OTHER_CLASSES
+                  }
+                >
+                  {preset} min
+                </button>
+              ))}
+            </div>
+
+            <label
+              htmlFor={`${fieldId}-minutes`}
+              className="mt-3 block text-xs font-medium text-slate-700"
+            >
+              Minutes
+            </label>
+            <input
+              id={`${fieldId}-minutes`}
+              type="number"
+              min={PLANNED_MIN_MIN}
+              max={PLANNED_MIN_MAX}
+              step={1}
+              value={minutes}
+              onChange={(event) => {
+                setMinutes(event.target.value);
+                // The message described the value being replaced.
+                setMinutesError(null);
+              }}
+              disabled={starting}
+              aria-invalid={minutesError !== null}
+              aria-describedby={
+                minutesError !== null
+                  ? `${fieldId}-minutes-error`
+                  : `${fieldId}-minutes-hint`
+              }
+              className="mt-0.5 w-32 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 aria-[invalid=true]:border-amber-600"
+            />
+            <p
+              id={`${fieldId}-minutes-hint`}
+              className="mt-1 text-xs text-slate-500"
+            >
+              A preset fills this in; any length up to {String(PLANNED_MIN_MAX)}{" "}
+              minutes works.
+            </p>
+            {minutesError !== null ? (
+              <p
+                id={`${fieldId}-minutes-error`}
+                role="alert"
+                className="mt-1 text-xs text-amber-800"
+              >
+                {minutesError}
+              </p>
+            ) : null}
+          </section>
+
+          <button
+            type="submit"
+            disabled={starting}
+            className="mt-4 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-slate-900"
+          >
+            {starting ? "Starting…" : "Start session"}
+          </button>
+        </form>
+      ) : null}
+
+      {openSession !== null ? (
+        <>
+          {/* Named and focusable so a start can land focus here, the same way
+              the shell's `main` takes it on a view change; the outline is
+              left to the browser, which keeps that landing point visible. */}
+          <section
+            ref={sessionRef}
+            tabIndex={-1}
+            aria-label="Running session"
+            className="mt-6 rounded-md border border-slate-200 bg-white p-4"
+          >
+            {/* The clock is the session's, counted from the server's
+                `startedAt`: switching tasks moves the segment, not the
+                countdown, and an extend only raises `plannedMin`. */}
+            <Timer
+              startedAt={openSession.startedAt}
+              plannedMin={openSession.plannedMin}
+            />
+            <p className="mt-2 text-xs text-slate-600">
+              Planned: {openSession.plannedMin} minutes.
+            </p>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {EXTEND_STEPS.map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  onClick={() => {
+                    handleExtend(openSession, step);
+                  }}
+                  // Never disabled for a finished countdown — extending is
+                  // exactly what "time's up" offers — only for a total the
+                  // server would refuse, or while any session mutation is in
+                  // flight: this total is read off the session, so it is stale
+                  // until an unanswered switch or extend has landed.
+                  disabled={
+                    pending !== null ||
+                    openSession.plannedMin + step > PLANNED_MIN_MAX
+                  }
+                  className={ACTION_BUTTON_CLASSES}
+                >
+                  Add {step} min
+                </button>
+              ))}
+
+              {/* Present from the start so the screen does not grow a new
+                  control later; M4-T7 is what enables it. */}
+              <button
+                type="button"
+                onClick={onEnd}
+                disabled
+                aria-describedby={`${fieldId}-end-hint`}
+                className={ACTION_BUTTON_CLASSES}
+              >
+                End session
+              </button>
+            </div>
+            <p
+              id={`${fieldId}-end-hint`}
+              className="mt-2 text-xs text-slate-500"
+            >
+              {END_HINT}
+            </p>
+          </section>
+
+          <section
+            aria-labelledby={`${fieldId}-session-tasks`}
+            className="mt-6"
+          >
+            <h3
+              id={`${fieldId}-session-tasks`}
+              className="text-sm font-semibold text-slate-900"
+            >
+              Tasks in this session
+            </h3>
+            <p className="mt-1 text-xs text-slate-600">
+              Pick another one to move the clock onto it.
+            </p>
+
+            <ul className="mt-2 divide-y divide-slate-100 rounded-md border border-slate-200 bg-white">
+              {openSession.tasks.map((task) => {
+                const isActive = task.taskId === activeTaskId;
+                return (
+                  <li key={task.taskId}>
+                    {/* Rows stay enabled while a mutation is in flight: the
+                        guard in `handleSwitch` already ignores the tap, where
+                        disabling them would drop keyboard focus to `body`
+                        mid-request. */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSwitch(openSession, task.taskId, activeTaskId);
+                      }}
+                      aria-current={isActive ? "true" : undefined}
+                      aria-label={sessionRowLabel(task, isActive)}
+                      className={
+                        isActive
+                          ? `${SESSION_ROW_CLASSES} bg-slate-50`
+                          : SESSION_ROW_CLASSES
+                      }
+                    >
+                      <span
+                        className={
+                          isActive
+                            ? "block truncate text-sm font-medium text-slate-900"
+                            : "block truncate text-sm text-slate-900"
+                        }
+                      >
+                        {task.title}
+                      </span>
+                      <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+                        {/* Said in words, not by the highlight alone. */}
+                        {isActive ? (
+                          <span className="font-medium text-slate-900">
+                            Working on this now
+                          </span>
+                        ) : null}
+                        {task.project !== null ? (
+                          <span>{task.project}</span>
+                        ) : null}
+                        {task.estimateMin !== null ? (
+                          <span>{task.estimateMin} min</span>
+                        ) : null}
+                      </span>
+                      {task.lastNote !== null ? (
+                        <span className="mt-1 block text-xs text-slate-600">
+                          Where you left off: {task.lastNote}
+                        </span>
+                      ) : null}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        </>
+      ) : null}
+
+      {/* One slot for both screens: a start, a switch and an extend each clear
+          it, so it only ever carries the latest failure. */}
+      {mutationError !== null ? (
+        <p role="alert" className={`mt-4 ${ALERT_CLASSES}`}>
+          {mutationError}
+        </p>
+      ) : null}
+    </div>
+  );
+}

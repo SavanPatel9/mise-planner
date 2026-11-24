@@ -1,0 +1,1235 @@
+import type { ActiveSessionDto, SessionTaskDto, Task } from "@mise/shared";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { Focus } from "./Focus";
+
+const SESSIONS = "/api/sessions";
+const ACTIVE = `${SESSIONS}/active`;
+const TASKS = "/api/tasks";
+
+/**
+ * Keyed by method as well as path, like the tasks harness: this screen reads
+ * and writes the same paths, and the answers are never the same.
+ */
+const GET_ACTIVE = `GET ${ACTIVE}`;
+const LIST_TASKS = `GET ${TASKS}`;
+const START = `POST ${SESSIONS}`;
+const switchKey = (id: string) => `POST ${SESSIONS}/${id}/switch`;
+const extendKey = (id: string) => `PATCH ${SESSIONS}/${id}`;
+
+/** Fixed "now"; every `startedAt` fixture is an offset from it. */
+const NOW = Date.parse("2026-11-22T09:30:00.000Z");
+const MINUTE = 60_000;
+
+const startedMinutesAgo = (minutes: number) =>
+  new Date(NOW - minutes * MINUTE).toISOString();
+
+const fetchMock = vi.fn<typeof fetch>();
+
+/** A handler per `METHOD /api/...`; anything unrouted is a test bug, not a 404. */
+type Routes = Record<string, () => Promise<Response>>;
+
+function route(routes: Routes): void {
+  fetchMock.mockImplementation((input, init) => {
+    const path = new URL(String(input), window.location.origin).pathname;
+    const key = `${init?.method ?? "GET"} ${path}`;
+    const handler = routes[key];
+    if (handler === undefined) {
+      return Promise.reject(new Error(`unrouted fetch: ${key}`));
+    }
+
+    return handler();
+  });
+}
+
+function json(status: number, body: unknown): () => Promise<Response> {
+  return () =>
+    Promise.resolve(
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+}
+
+const ok = (body: unknown) => json(200, body);
+const noContent = () => Promise.resolve(new Response(null, { status: 204 }));
+
+/** A request that never reaches the server: what `fetch` itself rejects with. */
+const offline = (): Promise<Response> =>
+  Promise.reject(new TypeError("Failed to fetch"));
+
+/**
+ * Answers differently per call, for the one path this screen reads twice: the
+ * mount read and the re-read a start does. The last handler keeps answering.
+ */
+function sequence(
+  ...handlers: Array<() => Promise<Response>>
+): () => Promise<Response> {
+  let call = 0;
+  return () => {
+    const handler = handlers[Math.min(call, handlers.length - 1)];
+    call += 1;
+    // `handlers` is never empty at any call site, and an empty one is a test
+    // bug worth throwing over rather than answering.
+    if (handler === undefined) {
+      throw new Error("sequence() needs at least one handler");
+    }
+
+    return handler();
+  };
+}
+
+/** Lets a test hold a request in flight and assert the optimistic state. */
+function deferred(): {
+  promise: Promise<Response>;
+  resolve: (value: Response) => void;
+  reject: (reason: unknown) => void;
+} {
+  let resolve!: (value: Response) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<Response>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+
+  return { promise, resolve, reject };
+}
+
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/** An open task row as `GET /api/tasks` returns it. */
+function task(overrides: Partial<Task>): Task {
+  return {
+    id: "t1",
+    title: "Prep mise",
+    project: null,
+    estimateMin: null,
+    priority: 2,
+    dueAt: null,
+    status: "TODO",
+    source: "MANUAL",
+    deferCount: 0,
+    createdAt: "2026-11-16T08:00:00.000Z",
+    updatedAt: "2026-11-16T08:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function sessionTask(overrides: Partial<SessionTaskDto>): SessionTaskDto {
+  return {
+    taskId: "t1",
+    title: "Prep mise",
+    project: null,
+    estimateMin: null,
+    priority: 2,
+    outcome: null,
+    note: null,
+    lastNote: null,
+    ...overrides,
+  };
+}
+
+/** A running session: 25 minutes, started now, open on its first task. */
+function session(overrides: Partial<ActiveSessionDto> = {}): ActiveSessionDto {
+  const tasks = overrides.tasks ?? [sessionTask({})];
+  const firstTaskId = tasks[0]?.taskId ?? "t1";
+
+  return {
+    id: "s1",
+    plannedMin: 25,
+    startedAt: new Date(NOW).toISOString(),
+    openSegment: {
+      id: "seg1",
+      taskId: firstTaskId,
+      startedAt: new Date(NOW).toISOString(),
+      endedAt: null,
+    },
+    ...overrides,
+    tasks,
+  };
+}
+
+/**
+ * Flushes whatever the screen is waiting on: `findBy*` and `waitFor` poll on
+ * faked timers that nothing here advances, so every await is an explicit
+ * drain of the microtask queue instead. Several passes, because the mount read
+ * chains `/sessions/active` into `/tasks` and a start chains the POST into a
+ * re-read.
+ */
+async function settle(): Promise<void> {
+  for (let pass = 0; pass < 6; pass += 1) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+const clock = () => {
+  const paragraph = screen.getByText("Time remaining").parentElement;
+  if (paragraph === null) {
+    throw new Error("the time-remaining label has no paragraph around it");
+  }
+
+  return paragraph;
+};
+
+/** Just the `m:ss` the user reads, with the sr-only label stripped off. */
+const digits = () =>
+  (clock().textContent ?? "")
+    .replace(/\s+/g, " ")
+    .replace("Time remaining", "")
+    .trim();
+
+const startButton = () =>
+  screen.getByRole("button", { name: /start session/i });
+const minutesField = () => screen.getByRole("spinbutton", { name: "Minutes" });
+
+/** The row the clock is on, by `aria-current` — the highlight's own signal. */
+const currentRowName = () => {
+  const current = screen
+    .getAllByRole("button")
+    .filter((button) => button.getAttribute("aria-current") === "true");
+  expect(current).toHaveLength(1);
+
+  return current[0]?.getAttribute("aria-label") ?? "";
+};
+
+/** Every request this test issued matching `method` + `path`, in order. */
+const callsTo = (method: string, path: string) =>
+  fetchMock.mock.calls.filter(
+    ([input, init]) =>
+      String(input) === path && (init?.method ?? "GET") === method,
+  );
+
+/** Renders the screen with no session handed down, so it reads `/active`. */
+async function renderFocus(
+  props: Partial<Parameters<typeof Focus>[0]> = {},
+): Promise<{ onSessionChange: ReturnType<typeof vi.fn> }> {
+  const onSessionChange = vi.fn();
+  render(
+    <Focus
+      session={props.session ?? null}
+      onSessionChange={props.onSessionChange ?? onSessionChange}
+      onEnd={props.onEnd}
+    />,
+  );
+  await settle();
+
+  return { onSessionChange };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  vi.stubGlobal("fetch", fetchMock);
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  fetchMock.mockReset();
+  vi.useRealTimers();
+});
+
+describe("Focus load", () => {
+  it("offers the picker when no session is open", async () => {
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok([
+        task({
+          id: "t1",
+          title: "Write spec",
+          project: "Acme",
+          estimateMin: 30,
+        }),
+        task({ id: "t2", title: "Sharpen knives", status: "IN_PROGRESS" }),
+      ]),
+    });
+
+    await renderFocus();
+
+    expect(
+      screen.getByRole("heading", { name: /tasks for this session/i }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Write spec, Acme, 30 min" }),
+    ).toBeInTheDocument();
+    // "In progress" is part of the row's name, not colour alone.
+    expect(
+      screen.getByRole("button", { name: "Sharpen knives, In progress" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+  });
+
+  it("leaves done and dropped tasks out of the picker", async () => {
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok([
+        task({ id: "t1", title: "Write spec" }),
+        task({ id: "t2", title: "Finished thing", status: "DONE" }),
+        task({ id: "t3", title: "Abandoned thing", status: "DROPPED" }),
+      ]),
+    });
+
+    await renderFocus();
+
+    expect(screen.getByText("Write spec")).toBeInTheDocument();
+    expect(screen.queryByText("Finished thing")).not.toBeInTheDocument();
+    expect(screen.queryByText("Abandoned thing")).not.toBeInTheDocument();
+  });
+
+  it("says so when there is nothing open to work on", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok([]) });
+
+    await renderFocus();
+
+    expect(screen.getByText(/nothing open to work on/i)).toBeInTheDocument();
+  });
+
+  it("explains a session read that failed", async () => {
+    route({ [GET_ACTIVE]: offline });
+
+    await renderFocus();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't load your session/i,
+    );
+    // No half-screen behind the failure: neither the picker nor a clock.
+    expect(
+      screen.queryByRole("heading", { name: /tasks for this session/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+  });
+
+  it("explains it when the task list is what failed", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: offline });
+
+    await renderFocus();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't load your session/i,
+    );
+  });
+
+  it("shows a busy indicator until /active answers", async () => {
+    const active = deferred();
+    route({ [GET_ACTIVE]: () => active.promise, [LIST_TASKS]: ok([]) });
+
+    render(<Focus session={null} onSessionChange={vi.fn()} />);
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /loading your session/i,
+    );
+
+    await act(async () => {
+      active.resolve(new Response(null, { status: 204 }));
+      await active.promise;
+    });
+    await settle();
+
+    expect(screen.queryByText(/loading your session/i)).not.toBeInTheDocument();
+  });
+
+  it("resumes the open session, counted from the server's startedAt", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(10),
+          plannedMin: 25,
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    // The refresh case: 15 minutes left on first paint, not a fresh 25:00.
+    expect(digits()).toBe("15:00");
+    expect(screen.getByText("Planned: 25 minutes.")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /tasks in this session/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("leaves focus alone when a session is already running on arrival", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    // Loaded straight into "active" — no setup screen was ever shown to hand
+    // focus off from, so the body keeps it.
+    expect(document.body).toHaveFocus();
+    expect(
+      screen.getByRole("region", { name: "Running session" }),
+    ).not.toHaveFocus();
+  });
+
+  it("takes a session handed down by the shell without reading /active again", async () => {
+    route({ [GET_ACTIVE]: offline });
+
+    await renderFocus({
+      session: session({
+        startedAt: startedMinutesAgo(5),
+        tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+      }),
+    });
+
+    expect(digits()).toBe("20:00");
+    expect(callsTo("GET", ACTIVE)).toHaveLength(0);
+  });
+
+  it("reports the session it loaded up to the shell", async () => {
+    const open = session({ tasks: [sessionTask({ taskId: "t1" })] });
+    route({ [GET_ACTIVE]: ok(open) });
+
+    const { onSessionChange } = await renderFocus();
+
+    expect(onSessionChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: "s1" }),
+    );
+  });
+
+  it("reports no session to the shell when there is none", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok([]) });
+
+    const { onSessionChange } = await renderFocus();
+
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe("Focus start", () => {
+  const OPEN_TASKS = [
+    task({ id: "t1", title: "Write spec" }),
+    task({ id: "t2", title: "Sharpen knives" }),
+  ];
+
+  const pick = (name: RegExp) => {
+    fireEvent.click(screen.getByRole("button", { name }));
+  };
+
+  it("starts on the first task picked, then renders the re-read's notes", async () => {
+    const started = session({
+      plannedMin: 50,
+      tasks: [
+        sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+        sessionTask({ taskId: "t1", title: "Write spec" }),
+      ],
+      openSegment: {
+        id: "seg1",
+        taskId: "t2",
+        startedAt: new Date(NOW).toISOString(),
+        endedAt: null,
+      },
+    });
+    route({
+      // 204 on mount, then the session with its carry notes on the re-read.
+      [GET_ACTIVE]: sequence(
+        noContent,
+        ok({
+          ...started,
+          tasks: [
+            sessionTask({
+              taskId: "t2",
+              title: "Sharpen knives",
+              lastNote: "stopped at the boning knife",
+            }),
+            sessionTask({ taskId: "t1", title: "Write spec" }),
+          ],
+        }),
+      ),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      // The start response carries `lastNote: null` for every task, which is
+      // exactly why the screen must land on the re-read instead.
+      [START]: json(201, started),
+    });
+
+    await renderFocus();
+
+    // Picked second-then-first: the order of taps is the order sent, and its
+    // first entry is where the clock starts.
+    pick(/^Sharpen knives/);
+    pick(/^Write spec/);
+    fireEvent.click(screen.getByRole("button", { name: "50 min" }));
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      SESSIONS,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ plannedMin: 50, taskIds: ["t2", "t1"] }),
+      }),
+    );
+    // The mount read plus the re-read the start does.
+    expect(callsTo("GET", ACTIVE)).toHaveLength(2);
+    expect(digits()).toBe("50:00");
+    expect(
+      screen.getByText("Where you left off: stopped at the boning knife"),
+    ).toBeInTheDocument();
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+  });
+
+  it("falls back to the start response when the re-read fails", async () => {
+    const started = session({
+      tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, offline),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: json(201, started),
+    });
+
+    await renderFocus();
+
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+    await settle();
+
+    // The session did start: dropping it would leave the screen lying.
+    expect(digits()).toBe("25:00");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("lands on the session already open when the start 409s", async () => {
+    const existing = session({
+      startedAt: startedMinutesAgo(12),
+      tasks: [sessionTask({ taskId: "t9", title: "Left running elsewhere" })],
+      openSegment: {
+        id: "seg9",
+        taskId: "t9",
+        startedAt: startedMinutesAgo(12),
+        endedAt: null,
+      },
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(existing)),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: json(409, { error: "A session is already open" }),
+    });
+
+    await renderFocus();
+
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+    await settle();
+
+    // A conflict the user cannot act on: show them the running session.
+    expect(digits()).toBe("13:00");
+    expect(screen.getByText("Left running elsewhere")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("refuses to start with nothing picked, without spending a request", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok(OPEN_TASKS) });
+
+    await renderFocus();
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /pick at least one task/i,
+    );
+    expect(callsTo("POST", SESSIONS)).toHaveLength(0);
+  });
+
+  it("refuses an empty minutes field on the form rather than at the server", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok(OPEN_TASKS) });
+
+    await renderFocus();
+    pick(/^Write spec/);
+    fireEvent.change(minutesField(), { target: { value: "" } });
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Enter a whole number of minutes between 1 and 600.",
+    );
+    expect(minutesField()).toHaveAttribute("aria-invalid", "true");
+    expect(callsTo("POST", SESSIONS)).toHaveLength(0);
+  });
+
+  it("fills the minutes field from a preset and says which one is chosen", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok(OPEN_TASKS) });
+
+    await renderFocus();
+
+    expect(screen.getByRole("button", { name: "25 min" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "90 min" }));
+
+    expect(minutesField()).toHaveValue(90);
+    expect(screen.getByRole("button", { name: "90 min" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByRole("button", { name: "25 min" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+  });
+
+  it("names the pick order on each row and counts them in one live line", async () => {
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok(OPEN_TASKS) });
+
+    await renderFocus();
+    pick(/^Sharpen knives/);
+    pick(/^Write spec/);
+
+    expect(
+      screen.getByRole("button", { name: "Sharpen knives, picked 1 of 2" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Write spec, picked 2 of 2" }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      /2 picked — starting with “Sharpen knives”/,
+    );
+  });
+
+  it("stops the picker at the server's ceiling of 20 tasks", async () => {
+    const many = Array.from({ length: 21 }, (_, i) =>
+      task({ id: `t${i + 1}`, title: `Task ${i + 1}` }),
+    );
+    route({ [GET_ACTIVE]: noContent, [LIST_TASKS]: ok(many) });
+
+    await renderFocus();
+
+    for (let i = 1; i <= 20; i += 1) {
+      pick(new RegExp(`^Task ${i}$`));
+    }
+
+    const unpicked = screen.getByRole("button", { name: /^Task 21$/ });
+    expect(unpicked).toBeDisabled();
+
+    fireEvent.click(unpicked);
+
+    // Still unpicked: the ceiling is a backstop, not just a disabled look.
+    expect(
+      screen.queryByRole("button", { name: /^Task 21,/ }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "That's all 20 tasks one session can hold.",
+    );
+
+    // Unpicking one frees a slot for the 21st.
+    fireEvent.click(screen.getByRole("button", { name: /^Task 1,/ }));
+
+    expect(screen.getByRole("button", { name: /^Task 21$/ })).toBeEnabled();
+  });
+
+  it("moves focus onto the running session once the start lands", async () => {
+    const started = session({
+      tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(started)),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: json(201, started),
+    });
+
+    await renderFocus();
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(
+      screen.getByRole("region", { name: "Running session" }),
+    ).toHaveFocus();
+  });
+
+  it("moves focus onto the running session when a start 409s onto one already open", async () => {
+    const existing = session({
+      tasks: [sessionTask({ taskId: "t9", title: "Left running elsewhere" })],
+      openSegment: {
+        id: "seg9",
+        taskId: "t9",
+        startedAt: startedMinutesAgo(12),
+        endedAt: null,
+      },
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(existing)),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: json(409, { error: "A session is already open" }),
+    });
+
+    await renderFocus();
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(
+      screen.getByRole("region", { name: "Running session" }),
+    ).toHaveFocus();
+  });
+
+  it("holds the form while the start is in flight and reports a failure", async () => {
+    const start = deferred();
+    route({
+      [GET_ACTIVE]: sequence(noContent),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: () => start.promise,
+    });
+
+    await renderFocus();
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+
+    expect(screen.getByRole("button", { name: /starting…/i })).toBeDisabled();
+    // A second submit while the first is unanswered must not open two
+    // sessions.
+    fireEvent.click(screen.getByRole("button", { name: /starting…/i }));
+    expect(callsTo("POST", SESSIONS)).toHaveLength(1);
+
+    await act(async () => {
+      start.resolve(jsonResponse(500, { error: "Internal error" }));
+      await start.promise;
+    });
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't start the session/i,
+    );
+    // Still the form, with the pick kept, so a retry is one click.
+    expect(startButton()).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Write spec, picked 1 of 1" }),
+    ).toBeInTheDocument();
+  });
+
+  it("passes a 429 on as its own line rather than the generic failure", async () => {
+    route({
+      [GET_ACTIVE]: sequence(noContent),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [START]: json(429, { error: "Too many requests" }),
+    });
+
+    await renderFocus();
+    pick(/^Write spec/);
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(/give it a moment/i);
+  });
+});
+
+describe("Focus switch", () => {
+  const TWO_TASK_SESSION = session({
+    tasks: [
+      sessionTask({ taskId: "t1", title: "Write spec" }),
+      sessionTask({
+        taskId: "t2",
+        title: "Sharpen knives",
+        project: "Kitchen",
+        estimateMin: 15,
+        lastNote: "stopped at the boning knife",
+      }),
+    ],
+  });
+
+  const row = (name: RegExp) => screen.getByRole("button", { name });
+
+  it("moves the highlight on tap, posts the switch, and reconciles", async () => {
+    const switched = deferred();
+    route({
+      [GET_ACTIVE]: ok(TWO_TASK_SESSION),
+      [switchKey("s1")]: () => switched.promise,
+    });
+
+    await renderFocus();
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+
+    fireEvent.click(row(/^Sharpen knives/));
+
+    // Optimistic: the highlight is on the tapped row before the server has
+    // said anything.
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1/switch`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ taskId: "t2" }),
+      }),
+    );
+
+    await act(async () => {
+      switched.resolve(
+        jsonResponse(200, {
+          ...TWO_TASK_SESSION,
+          openSegment: {
+            id: "seg2",
+            taskId: "t2",
+            startedAt: new Date(NOW).toISOString(),
+            endedAt: null,
+          },
+        }),
+      );
+      await switched.promise;
+    });
+    await settle();
+
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("rolls the highlight back and says so when the switch is refused", async () => {
+    route({
+      [GET_ACTIVE]: ok(TWO_TASK_SESSION),
+      [switchKey("s1")]: json(500, { error: "Internal error" }),
+    });
+
+    await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+
+    // The clock is still on the task the server has open.
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't switch tasks/i,
+    );
+  });
+
+  it("ignores a second tap while a switch is unanswered", async () => {
+    const switched = deferred();
+    route({
+      [GET_ACTIVE]: ok(TWO_TASK_SESSION),
+      [switchKey("s1")]: () => switched.promise,
+    });
+
+    await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+    fireEvent.click(row(/^Write spec/));
+
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(1);
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+
+    await act(async () => {
+      switched.resolve(
+        jsonResponse(200, {
+          ...TWO_TASK_SESSION,
+          openSegment: {
+            id: "seg2",
+            taskId: "t2",
+            startedAt: new Date(NOW).toISOString(),
+            endedAt: null,
+          },
+        }),
+      );
+      await switched.promise;
+    });
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(1);
+  });
+
+  it("spends no request on a tap on the task already open", async () => {
+    route({ [GET_ACTIVE]: ok(TWO_TASK_SESSION) });
+
+    await renderFocus();
+    fireEvent.click(row(/^Write spec, Working on this now/));
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(0);
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+  });
+
+  it("leaves the countdown alone when the clock moves to another task", async () => {
+    route({
+      [GET_ACTIVE]: ok({
+        ...TWO_TASK_SESSION,
+        startedAt: startedMinutesAgo(10),
+      }),
+      [switchKey("s1")]: ok({
+        ...TWO_TASK_SESSION,
+        startedAt: startedMinutesAgo(10),
+        // The new segment starts now; the session's own clock does not.
+        openSegment: {
+          id: "seg2",
+          taskId: "t2",
+          startedAt: new Date(NOW).toISOString(),
+          endedAt: null,
+        },
+      }),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("15:00");
+
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+
+    expect(digits()).toBe("15:00");
+  });
+
+  it("carries each task's own prior note onto its row", async () => {
+    route({ [GET_ACTIVE]: ok(TWO_TASK_SESSION) });
+
+    await renderFocus();
+
+    expect(
+      within(row(/^Sharpen knives/)).getByText(
+        "Where you left off: stopped at the boning knife",
+      ),
+    ).toBeInTheDocument();
+    // Said in the row's name too, not left to the small print.
+    expect(
+      row(/^Sharpen knives, Kitchen, 15 min, Where you left off:/),
+    ).toBeInTheDocument();
+    // The other task has never been in an ended session: no stray line, and
+    // nothing about it in the row's name either.
+    expect(
+      within(row(/^Write spec/)).queryByText(/where you left off/i),
+    ).not.toBeInTheDocument();
+    expect(row(/^Write spec/)).toHaveAccessibleName(
+      "Write spec, Working on this now",
+    );
+  });
+
+  it("highlights the session's first task when the server reports no open segment", async () => {
+    route({
+      [GET_ACTIVE]: ok({ ...TWO_TASK_SESSION, openSegment: null }),
+    });
+
+    await renderFocus();
+
+    // Reachable in the window around an end request: no highlight at all
+    // would be worse than naming the first task.
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+  });
+});
+
+describe("Focus extend", () => {
+  const ONE_TASK = [sessionTask({ taskId: "t1", title: "Write spec" })];
+
+  it("sends the new total and shows it on the clock", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(10),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(10),
+          plannedMin: 35,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("15:00");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    // The total, not the increment: a retry cannot stack a second extension.
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 35 }),
+      }),
+    );
+    expect(digits()).toBe("25:00");
+    expect(screen.getByText("Planned: 35 minutes.")).toBeInTheDocument();
+  });
+
+  it("sends 25 as a total too, from the second step", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 50, tasks: ONE_TASK })),
+      [extendKey("s1")]: ok(session({ plannedMin: 75, tasks: ONE_TASK })),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 25 min" }));
+    await settle();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 75 }),
+      }),
+    );
+    expect(digits()).toBe("1:15:00");
+  });
+
+  it("reports a refused extend and leaves the planned length alone", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+      [extendKey("s1")]: json(500, { error: "Internal error" }),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't add the time/i,
+    );
+    expect(screen.getByText("Planned: 25 minutes.")).toBeInTheDocument();
+    expect(digits()).toBe("25:00");
+    // Released for the retry it just invited.
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+  });
+
+  it("only disables the step that would pass the 600-minute ceiling", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 580, tasks: ONE_TASK })) });
+
+    await renderFocus();
+
+    // 590 is fine; 605 is a total the server would refuse.
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeDisabled();
+  });
+
+  it("allows the step that lands exactly on 600", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 575, tasks: ONE_TASK })) });
+
+    await renderFocus();
+
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeEnabled();
+  });
+
+  it("disables both steps once no extend could be accepted", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 600, tasks: ONE_TASK })) });
+
+    await renderFocus();
+
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeDisabled();
+  });
+
+  it("holds both steps while one extend is in flight", async () => {
+    const extend = deferred();
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+      [extendKey("s1")]: () => extend.promise,
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeDisabled();
+
+    await act(async () => {
+      extend.resolve(
+        jsonResponse(200, session({ plannedMin: 35, tasks: ONE_TASK })),
+      );
+      await extend.promise;
+    });
+    await settle();
+
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+  });
+
+  it("reports the extended session up to the shell", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+      [extendKey("s1")]: ok(session({ plannedMin: 35, tasks: ONE_TASK })),
+    });
+
+    const { onSessionChange } = await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    expect(onSessionChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ plannedMin: 35 }),
+    );
+  });
+});
+
+describe("Focus mutation guard", () => {
+  const TWO_TASK_SESSION = session({
+    tasks: [
+      sessionTask({ taskId: "t1", title: "Write spec" }),
+      sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+    ],
+  });
+
+  const row = (name: RegExp) => screen.getByRole("button", { name });
+
+  it("disables both extend steps while a switch is unanswered, then releases them", async () => {
+    const switched = deferred();
+    route({
+      [GET_ACTIVE]: ok(TWO_TASK_SESSION),
+      [switchKey("s1")]: () => switched.promise,
+    });
+
+    await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+
+    const addTen = screen.getByRole("button", { name: "Add 10 min" });
+    const addTwentyFive = screen.getByRole("button", { name: "Add 25 min" });
+    expect(addTen).toBeDisabled();
+    expect(addTwentyFive).toBeDisabled();
+
+    // Disabled is not merely cosmetic: the tap must not reach the server.
+    fireEvent.click(addTen);
+    expect(callsTo("PATCH", `${SESSIONS}/s1`)).toHaveLength(0);
+
+    await act(async () => {
+      switched.resolve(
+        jsonResponse(200, {
+          ...TWO_TASK_SESSION,
+          openSegment: {
+            id: "seg2",
+            taskId: "t2",
+            startedAt: new Date(NOW).toISOString(),
+            endedAt: null,
+          },
+        }),
+      );
+      await switched.promise;
+    });
+    await settle();
+
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeEnabled();
+  });
+
+  it("blocks a switch while an extend is unanswered, then allows one once it lands", async () => {
+    const extend = deferred();
+    route({
+      [GET_ACTIVE]: ok(TWO_TASK_SESSION),
+      [extendKey("s1")]: () => extend.promise,
+      [switchKey("s1")]: ok({
+        ...TWO_TASK_SESSION,
+        plannedMin: 35,
+        openSegment: {
+          id: "seg2",
+          taskId: "t2",
+          startedAt: new Date(NOW).toISOString(),
+          endedAt: null,
+        },
+      }),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+
+    fireEvent.click(row(/^Sharpen knives/));
+
+    // No request, and the highlight never left the task the server has open.
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(0);
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+
+    await act(async () => {
+      extend.resolve(
+        jsonResponse(200, { ...TWO_TASK_SESSION, plannedMin: 35 }),
+      );
+      await extend.promise;
+    });
+    await settle();
+
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(1);
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+  });
+});
+
+describe("Focus time's up", () => {
+  const ONE_TASK = [sessionTask({ taskId: "t1", title: "Write spec" })];
+
+  it("announces the bell and still offers an extend", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(25),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(25),
+          plannedMin: 35,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    expect(digits()).toBe("0:00");
+    expect(
+      screen.getByText(/time's up — wrap up or extend/i),
+    ).toBeInTheDocument();
+    // Extending is exactly what "time's up" offers.
+    const addTen = screen.getByRole("button", { name: "Add 10 min" });
+    expect(addTen).toBeEnabled();
+
+    fireEvent.click(addTen);
+    await settle();
+
+    expect(digits()).toBe("10:00");
+    expect(screen.queryByText(/time's up/i)).not.toBeInTheDocument();
+  });
+
+  it("crosses zero on its own while the screen is open", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(24),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("1:00");
+    expect(screen.queryByText(/time's up/i)).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    expect(digits()).toBe("0:00");
+    expect(screen.getByText(/time's up/i)).toBeInTheDocument();
+  });
+
+  it("offers the End button from the start, disabled until the finish flow lands", async () => {
+    const onEnd = vi.fn();
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(25),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus({ onEnd });
+
+    const end = screen.getByRole("button", { name: /end session/i });
+    expect(end).toBeDisabled();
+    expect(end).toHaveAccessibleDescription(/coming next/i);
+
+    fireEvent.click(end);
+    expect(onEnd).not.toHaveBeenCalled();
+  });
+});

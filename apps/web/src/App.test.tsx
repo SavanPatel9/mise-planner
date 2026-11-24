@@ -17,6 +17,7 @@ const ME = "/api/me";
 const LOGOUT = "/api/auth/logout";
 const SETTINGS = "/api/settings";
 const TASKS = "/api/tasks";
+const ACTIVE_SESSION = "/api/sessions/active";
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -51,15 +52,17 @@ const unauthorized = json(401, { error: "Unauthorized" });
 
 /**
  * Routed for every test unless it says otherwise: the signed-in shell reads
- * settings on mount to fill in a detected timezone, and its default view is
- * now the task list, which reads `/api/tasks` — neither is what the tests
- * here are about. `EXPLICIT` is the quiet answer — detection leaves an
- * explicit choice alone, so no `PATCH` follows — and an empty task list is
- * the quiet answer on the other path.
+ * settings on mount to fill in a detected timezone, reads the open session for
+ * its nav dot, and its default view is the task list, which reads
+ * `/api/tasks` — none of it is what the tests here are about. `EXPLICIT` is
+ * the quiet answer — detection leaves an explicit choice alone, so no `PATCH`
+ * follows — and an empty task list and no open session are the quiet answers
+ * on the other two.
  */
 const DEFAULT_ROUTES: Routes = {
   [SETTINGS]: ok({ timezone: "UTC", timezoneSource: "EXPLICIT" }),
   [TASKS]: ok([]),
+  [ACTIVE_SESSION]: noContent,
 };
 
 /** A request that never reaches the server: what `fetch` itself rejects with. */
@@ -453,8 +456,12 @@ describe("App shell navigation", () => {
   const DETECTED = "/api/settings/detected";
 
   const settingsToggle = () => screen.getByRole("button", { name: "Settings" });
-  const backToToday = () =>
-    screen.getByRole("button", { name: /back to today/i });
+  const todayNav = () => screen.getByRole("button", { name: "Today" });
+  /**
+   * Matched on the start of the name: with a session open the nav item is
+   * called "Focus, session active", and both spellings are this one control.
+   */
+  const focusNav = () => screen.getByRole("button", { name: /^focus/i });
   const main = () => screen.getByRole("main");
 
   /**
@@ -478,6 +485,7 @@ describe("App shell navigation", () => {
     await renderShell();
 
     expect(main()).toHaveAccessibleName("Today");
+    expect(todayNav()).toHaveAttribute("aria-current", "page");
     fireEvent.click(settingsToggle());
 
     // The landmark is renamed, not just its contents swapped: that name is
@@ -489,16 +497,34 @@ describe("App shell navigation", () => {
     expect(
       screen.queryByRole("heading", { name: "Today" }),
     ).not.toBeInTheDocument();
+    // Which view you are on, said in the nav rather than by styling alone.
+    expect(settingsToggle()).toHaveAttribute("aria-current", "page");
+    expect(todayNav()).not.toHaveAttribute("aria-current");
 
-    fireEvent.click(backToToday());
+    fireEvent.click(todayNav());
 
     expect(main()).toHaveAccessibleName("Today");
     expect(
       screen.getByRole("heading", { name: "Today", level: 2 }),
     ).toBeInTheDocument();
-    // The one toggle has to offer the way back out again, or settings is a
-    // dead end until the page is reloaded.
+    // Every view stays one click away from every other, or a screen is a dead
+    // end until the page is reloaded.
     expect(settingsToggle()).toBeInTheDocument();
+    expect(focusNav()).toBeInTheDocument();
+    expect(todayNav()).toHaveAttribute("aria-current", "page");
+  });
+
+  it("reaches the focus screen from the header", async () => {
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    fireEvent.click(focusNav());
+
+    expect(main()).toHaveAccessibleName("Focus");
+    expect(
+      await screen.findByRole("heading", { name: "Focus", level: 2 }),
+    ).toBeInTheDocument();
+    expect(focusNav()).toHaveAttribute("aria-current", "page");
   });
 
   it("moves focus to the main landmark on every view change", async () => {
@@ -508,8 +534,41 @@ describe("App shell navigation", () => {
     fireEvent.click(settingsToggle());
     expect(main()).toHaveFocus();
 
-    fireEvent.click(backToToday());
+    fireEvent.click(focusNav());
     expect(main()).toHaveFocus();
+
+    fireEvent.click(todayNav());
+    expect(main()).toHaveFocus();
+  });
+
+  it("marks the focus nav item when a session is running", async () => {
+    const open = {
+      id: "s1",
+      plannedMin: 25,
+      startedAt: new Date().toISOString(),
+      tasks: [],
+      openSegment: null,
+    };
+    route({ [ME]: ok(USER), [ACTIVE_SESSION]: ok(open) });
+    await renderShell();
+
+    // A dot alone would say it in colour only: the words have to be in the
+    // control's name.
+    await waitFor(() => {
+      expect(focusNav()).toHaveAccessibleName(/session active/i);
+    });
+  });
+
+  it("leaves the focus nav item unmarked when no session is running", async () => {
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    // `/active` answered 204 — nothing is running, so nothing to announce.
+    expect(focusNav()).toHaveAccessibleName("Focus");
+    await waitFor(() => {
+      expect(callsTo(ACTIVE_SESSION)).toHaveLength(1);
+    });
+    expect(focusNav()).toHaveAccessibleName("Focus");
   });
 
   it("leaves focus alone on arrival, including StrictMode's second pass", async () => {
@@ -612,8 +671,9 @@ describe("App shell navigation", () => {
     expect(await signInLink()).toBeInTheDocument();
 
     // Settings is signed-in work: a visitor's detection request would only
-    // ever come back 401.
+    // ever come back 401. So is the session read behind the nav dot.
     expect(callsTo(SETTINGS)).toHaveLength(0);
+    expect(callsTo(ACTIVE_SESSION)).toHaveLength(0);
   });
 });
 

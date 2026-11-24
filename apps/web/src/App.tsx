@@ -1,9 +1,11 @@
-import type { MeResponse } from "@mise/shared";
+import type { ActiveSessionDto, MeResponse } from "@mise/shared";
 import { useEffect, useRef, useState } from "react";
 
+import { getActiveSession } from "./api/sessions";
 import { AuthProvider } from "./auth/AuthProvider";
 import { useAuth } from "./auth/authContext";
 import { stripAuthErrorParam } from "./auth/authError";
+import { Focus } from "./pages/Focus";
 import { Settings } from "./pages/Settings";
 import { SignIn } from "./pages/SignIn";
 import { Tasks } from "./pages/Tasks";
@@ -44,13 +46,23 @@ function AuthGate() {
   return <AppShell user={state.user} onSignOut={signOut} />;
 }
 
-/** Which screen the shell is showing. No router: there are two of them. */
-type View = "today" | "settings";
+/** Which screen the shell is showing. No router: there are three of them. */
+type View = "today" | "focus" | "settings";
 
 const VIEW_LABELS: Record<View, string> = {
   today: "Today",
+  focus: "Focus",
   settings: "Settings",
 };
+
+/** Nav order, which is also tab order. */
+const VIEWS: readonly View[] = ["today", "focus", "settings"];
+
+const NAV_BUTTON_CLASSES =
+  "rounded-md border px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
+/** The current view is named by `aria-current`; this is the matching styling. */
+const NAV_CURRENT_CLASSES = `${NAV_BUTTON_CLASSES} border-slate-900 bg-slate-900 text-white`;
+const NAV_OTHER_CLASSES = `${NAV_BUTTON_CLASSES} border-slate-300 text-slate-700 hover:bg-slate-100`;
 
 function AppShell({
   user,
@@ -62,6 +74,11 @@ function AppShell({
   const [signOutFailed, setSignOutFailed] = useState(false);
   const [signOutPending, setSignOutPending] = useState(false);
   const [view, setView] = useState<View>("today");
+  // The open session lives here rather than in `Focus`: the nav dot needs it
+  // while that screen is unmounted, and `Focus` takes it as its initial data
+  // so arriving there costs no second read. Kept in step by `Focus` itself —
+  // nothing polls, so it changes on this mount and on the user's own actions.
+  const [session, setSession] = useState<ActiveSessionDto | null>(null);
   const mainRef = useRef<HTMLElement>(null);
   const shownView = useRef<View | null>(null);
 
@@ -89,6 +106,25 @@ function AppShell({
     stripAuthErrorParam();
   }, []);
 
+  useEffect(() => {
+    let active = true;
+
+    void getActiveSession()
+      .then((open) => {
+        if (active) {
+          setSession(open);
+        }
+      })
+      // A failed read costs the nav dot and nothing else: the Focus screen
+      // does its own read and reports its own failure, so there is nothing
+      // for the shell to say here.
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleSignOut = () => {
     setSignOutFailed(false);
     // Held for the whole request so a retry-happy click can't spend several of
@@ -107,7 +143,11 @@ function AppShell({
 
   return (
     <div className="min-h-screen bg-slate-50">
-      <header className="flex items-center justify-between gap-4 border-b border-slate-200 bg-white px-6 py-4">
+      {/* Wraps rather than overflows: four controls plus the identity block
+          do not fit a 375px viewport, so they drop onto a second line there
+          instead of pushing past the edge. Padding is left matching `main`'s
+          at every width. */}
+      <header className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b border-slate-200 bg-white px-6 py-4">
         {/* `min-w-0` lets this flex child shrink below its content width so a
             long name or email truncates instead of squeezing the button. */}
         <div className="min-w-0">
@@ -117,18 +157,42 @@ function AppShell({
             {user.email}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setView((current) =>
-                current === "settings" ? "today" : "settings",
-              );
-            }}
-            className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900"
-          >
-            {view === "settings" ? "Back to today" : "Settings"}
-          </button>
+        {/* `shrink-0` still holds, so the buttons stack whole rather than
+            being squeezed narrower than their labels. */}
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          {/* One button per view rather than a toggle: there are three of them
+              now, and `aria-current` says which one you are on. */}
+          <nav aria-label="Views" className="flex flex-wrap items-center gap-2">
+            {VIEWS.map((item) => (
+              <button
+                key={item}
+                type="button"
+                onClick={() => {
+                  setView(item);
+                }}
+                aria-current={view === item ? "page" : undefined}
+                className={
+                  view === item ? NAV_CURRENT_CLASSES : NAV_OTHER_CLASSES
+                }
+              >
+                {VIEW_LABELS[item]}
+                {/* A running session, said twice: a dot for the eye and words
+                    for a screen reader, so the state is never colour alone. */}
+                {item === "focus" && session !== null ? (
+                  <>
+                    <span
+                      aria-hidden="true"
+                      className="ml-1.5 inline-block size-2 rounded-full bg-emerald-600 align-middle"
+                    />
+                    {/* Starts with a comma, not a space: the name
+                        computation trims each node, so a leading space
+                        would run the two words together. */}
+                    <span className="sr-only">, session active</span>
+                  </>
+                ) : null}
+              </button>
+            ))}
+          </nav>
           <button
             type="button"
             onClick={handleSignOut}
@@ -160,7 +224,11 @@ function AppShell({
         aria-label={VIEW_LABELS[view]}
         className="px-6 py-10"
       >
-        {view === "settings" ? <Settings /> : <Tasks />}
+        {view === "today" ? <Tasks /> : null}
+        {view === "focus" ? (
+          <Focus session={session} onSessionChange={setSession} />
+        ) : null}
+        {view === "settings" ? <Settings /> : null}
       </main>
     </div>
   );
