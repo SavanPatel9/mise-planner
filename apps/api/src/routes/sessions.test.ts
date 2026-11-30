@@ -92,6 +92,7 @@ import type {
   SessionTaskDto,
   TaskOutcome,
   TaskPriority,
+  TaskStatus,
 } from "@mise/shared";
 
 import { createApp } from "../app.js";
@@ -224,17 +225,24 @@ function sessionRow(overrides: Partial<SessionRow> = {}): SessionRow {
   };
 }
 
-/** A `Task` row as the session service selects it: five columns, no more. */
+/**
+ * A `Task` row as the session service selects it. `status` rides the start
+ * read only (the open-task gate) and never reaches the wire; the joined
+ * read-backs select the other five columns, with no status.
+ */
 interface TaskRow {
   id: string;
   title: string;
   project: string | null;
   estimateMin: number | null;
   priority: TaskPriority;
+  status: TaskStatus;
 }
 
 // `TASK_B` carries nulls in both nullable columns, so the mapper's handling of
-// an absent project and estimate is exercised by the happy path itself.
+// an absent project and estimate is exercised by the happy path itself — and
+// its status is `IN_PROGRESS` where the others are `TODO`, so the happy path
+// also proves both open statuses start a session.
 const TASK_ROWS: TaskRow[] = [
   {
     id: TASK_A,
@@ -242,6 +250,7 @@ const TASK_ROWS: TaskRow[] = [
     project: "mise",
     estimateMin: 30,
     priority: 2,
+    status: "TODO",
   },
   {
     id: TASK_B,
@@ -249,6 +258,7 @@ const TASK_ROWS: TaskRow[] = [
     project: null,
     estimateMin: null,
     priority: 1,
+    status: "IN_PROGRESS",
   },
   {
     id: TASK_C,
@@ -256,6 +266,7 @@ const TASK_ROWS: TaskRow[] = [
     project: "mise",
     estimateMin: 15,
     priority: 3,
+    status: "TODO",
   },
 ];
 
@@ -1843,6 +1854,67 @@ describe("the sessions router", () => {
         id: { in: [TASK_A, TASK_B, OTHER_TASK_ID] },
         userId: USER_ID,
       });
+    });
+
+    // Each closed status rides in next to an open task, so a pass that skipped
+    // the closed entry instead of failing the whole request could not survive.
+    const CLOSED_STATUSES: TaskStatus[] = ["DONE", "DROPPED"];
+
+    for (const status of CLOSED_STATUSES) {
+      it(`refuses a start naming a ${status} task, before any write`, async () => {
+        const { app, cookie } = await signedInApp();
+        // Both rows are this user's — the count matches — so the refusal can
+        // only be the status gate.
+        db.txTaskFindMany.mockResolvedValue([
+          taskRowOf(TASK_A),
+          { ...taskRowOf(TASK_B), status },
+        ]);
+
+        const response = await request(app)
+          .post("/api/sessions")
+          .set("Cookie", cookie)
+          .send({ plannedMin: PLANNED_MIN, taskIds: [TASK_A, TASK_B] });
+
+        // A 409 and not the foreign id's 404: the task is this user's, so
+        // there is nothing to keep secret — the request is simply wrong for
+        // the stored state, like a start while a session is open. The body
+        // names no task.
+        expect(response.status).toBe(409);
+        expect(response.body).toEqual({ error: "Conflict" });
+        expectNoWrite();
+        // And it died at the status gate, not the open-session conflict: the
+        // session probe never ran.
+        expect(db.txSessionFindFirst).not.toHaveBeenCalled();
+        // The status came back on the ownership read itself — one query, the
+        // gate's column in its select.
+        expect(
+          lastArg<{ select: Record<string, true> }>(db.txTaskFindMany).select
+            .status,
+        ).toBe(true);
+      });
+    }
+
+    it("answers 404, not 409, when a foreign id and a closed task are both named", async () => {
+      const { app, cookie } = await signedInApp();
+      // Two rows for three ids: the foreign one is missing, and one of the
+      // user's own is closed. Ownership is settled first, so the missing row
+      // wins and the response says nothing about the closed one.
+      db.txTaskFindMany.mockResolvedValue([
+        taskRowOf(TASK_A),
+        { ...taskRowOf(TASK_B), status: "DONE" },
+      ]);
+
+      const response = await request(app)
+        .post("/api/sessions")
+        .set("Cookie", cookie)
+        .send({
+          plannedMin: PLANNED_MIN,
+          taskIds: [TASK_A, TASK_B, OTHER_TASK_ID],
+        });
+
+      expect(response.status).toBe(404);
+      expect(response.body).toEqual({ error: "Not Found" });
+      expectNoWrite();
     });
 
     it("refuses a second session while one is still open", async () => {
@@ -3726,6 +3798,9 @@ describe("the sessions router", () => {
           project: null,
           estimateMin: null,
           priority: 2,
+          // Open on purpose: the 404 these tests expect can then only come
+          // from ownership, never from the status gate.
+          status: "TODO",
         },
         userId: OTHER_USER_ID,
       },

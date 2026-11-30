@@ -74,6 +74,30 @@ const TASK_SELECT = {
 
 type TaskSelect = typeof TASK_SELECT;
 
+/**
+ * The start read's row: everything `TaskRow` carries plus `status`, which only
+ * `startSession`'s open-task gate reads — it never reaches the wire. A column
+ * on the one read the start already makes, not a second query.
+ */
+type StartableTaskRow = TaskRow & { status: TaskStatus };
+
+const STARTABLE_TASK_SELECT = {
+  ...TASK_SELECT,
+  status: true,
+} satisfies Record<keyof StartableTaskRow, true>;
+
+type StartableTaskSelect = typeof STARTABLE_TASK_SELECT;
+
+/**
+ * The statuses a task can be worked on in. A session is time spent on tasks
+ * that are still open; `DONE` and `DROPPED` are both closed, and a start naming
+ * one is a stale client, not a plan.
+ */
+const OPEN_TASK_STATUSES: ReadonlySet<TaskStatus> = new Set([
+  "TODO",
+  "IN_PROGRESS",
+]);
+
 /** The two `SessionTask` columns the DTO carries, both written only at end. */
 type StoredSessionTask = Pick<SessionTaskDto, "outcome" | "note">;
 
@@ -238,7 +262,7 @@ type UpdateSessionArgs = {
 
 type FindTasksArgs = {
   where: UserScope & { id: { in: string[] } };
-  select: TaskSelect;
+  select: StartableTaskSelect;
 };
 
 /** Every `SessionTask` of one session — what both full session reads start from. */
@@ -455,7 +479,7 @@ export interface SessionTransactionClient {
     deleteMany: (args: DeleteSegmentArgs) => Promise<{ count: number }>;
   };
   task: {
-    findMany: (args: FindTasksArgs) => Promise<TaskRow[]>;
+    findMany: (args: FindTasksArgs) => Promise<StartableTaskRow[]>;
     updateMany: (args: UpdateTaskStatusArgs) => Promise<{ count: number }>;
   };
 }
@@ -773,7 +797,12 @@ export async function getActiveSession(
  * The order inside it is the point. The tasks are read and counted first: a
  * `taskId` that is not this user's fails the whole request before any row is
  * created, and that same read is what supplies the title, project, estimate and
- * priority of the response — no second query for the tasks it already has.
+ * priority of the response — no second query for the tasks it already has. The
+ * same read carries each task's `status`, and a task that is no longer open
+ * (`DONE` or `DROPPED`) fails the whole request too — a 409, where the foreign
+ * id is a 404; see the gate below for the taxonomy. The web client cannot
+ * build such a request (the picker lists open tasks only), so this is defense
+ * in depth against a stale client replaying yesterday's ids.
  *
  * Then the open-session check, which is *not* airtight, unlike the claim in
  * `services/rollover.ts`: there is no session row yet to lock, so under READ
@@ -814,13 +843,27 @@ export async function startSession(
   return client.$transaction(async (tx) => {
     const taskRows = await tx.task.findMany({
       where: { id: { in: input.taskIds }, userId },
-      select: TASK_SELECT,
+      select: STARTABLE_TASK_SELECT,
     });
     if (taskRows.length !== input.taskIds.length) {
       // A foreign id, a deleted one, or a duplicate (the schema rejects those
       // first, but this module does not depend on it): all of them are "one of
       // these tasks is not yours", and all of them stop here.
       throw notFound();
+    }
+
+    // Ownership settled, then status: a `DONE` or `DROPPED` task of this
+    // user's is a real row the request may know about, so it is not the 404
+    // above — existence stays secret only for rows that are not yours. It is
+    // the taxonomy's 409 instead, the same family as "a session is already
+    // open": the request is well-formed but the stored state refuses it, and
+    // the client's own task list is what tells it which task has closed. No
+    // task content in the body — `conflict()` carries none. The ownership read
+    // is also the status read (`STARTABLE_TASK_SELECT`), so this gate costs no
+    // second query, and it sits inside the transaction ahead of every write:
+    // a refused start still creates nothing.
+    if (taskRows.some((row) => !OPEN_TASK_STATUSES.has(row.status))) {
+      throw conflict();
     }
 
     const open = await tx.session.findFirst({
