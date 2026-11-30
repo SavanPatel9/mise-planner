@@ -742,7 +742,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## M5 — Brain-dump → Claude → editable preview → save
 
-- [ ] **M5-T1 — Claude structured-output parsing service**
+- [x] **M5-T1 — Claude structured-output parsing service** — done 2026-11-30 (on branch `m5-t1`, awaiting human review + merge)
   - depends-on: M3-T1
   - files: `packages/shared/src/parsedTask.ts`, `apps/api/src/services/claudeParser.ts`, `apps/api/src/services/claudeParser.test.ts`
   - accept:
@@ -756,6 +756,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
   - accept:
     - `POST /api/dump/parse` accepts raw text, returns parsed candidate tasks, and persists nothing.
     - Input length cap and a simple per-user request guard return `400`/`429` instead of calling Claude.
+    - `timezone` is validated as a real IANA zone (e.g. an `Intl` check) before it reaches `parseBrainDump`: a client-supplied zone must never land in the system prompt unvalidated (M5-T1 review finding).
 
 - [ ] **M5-T3 — Bulk task save route**
   - depends-on: M5-T2, M3-T2

@@ -12,6 +12,10 @@ export default defineConfig({
       // down: nothing committed here is a key, and no test may depend on its
       // value. `tokenCrypto.test.ts` still installs its own.
       TOKEN_ENCRYPTION_KEY: randomBytes(32).toString("base64"),
+      // The brain-dump parser service constructs its default Anthropic
+      // client at module import, which throws without a key. A throwaway
+      // dummy value — never asserted on, no real client call is made.
+      ANTHROPIC_API_KEY: "sk-ant-test-stub",
     },
   },
 });

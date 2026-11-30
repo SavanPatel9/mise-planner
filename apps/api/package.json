@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@mise/db": "*",
     "@mise/shared": "*",
     "connect-pg-simple": "^10.0.0",
