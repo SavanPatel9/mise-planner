@@ -580,59 +580,163 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## M4 — Multi-task Pomodoro
 
-- [ ] **M4-T1 — Shared session contracts**
+- [x] **M4-T1 — Shared session contracts** — done 2026-11-16, merged `7b424e4`
   - depends-on: M3-T1
-  - files: `packages/shared/src/session.ts`, `apps/api/src/routes/sessions.schema.ts`
+  - files: `packages/shared/src/session.ts`, `apps/api/src/routes/sessions.schema.ts`, `apps/api/src/routes/id.schema.ts`
+  - note (recorded by master session — the task agent didn't tick this entry):
+    id-shape check factored into `routes/id.schema.ts`, now shared by the task
+    and session schemas. Contracts include `ExtendSessionInput` (route lands in
+    M4-T2 as `PATCH /api/sessions/:id`, new total must exceed current).
   - accept:
     - Types for session start (plannedMin, taskIds), active-session state, segment switch, and end payload (per-task outcome + note) are exported and consumed by both apps.
     - Validation rejects empty task lists, unknown `plannedMin` values outside {25, 50, 90, custom-positive}, and duplicate taskIds.
 
-- [ ] **M4-T2 — Session start service and route**
+- [x] **M4-T2 — Session start service and route** — done 2026-11-16, commit
+      `e48c179` on branch `m4-t2`, awaiting merge
   - depends-on: M4-T1
-  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`, `apps/api/src/routes/sessions.test.ts`
+  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`, `apps/api/src/routes/sessions.test.ts` (+ mount in `apps/api/src/app.ts`)
+  - note: extend surface from the T1 design call landed here as
+    `PATCH /api/sessions/:id` (`extendSession`, upward-only, 404/409/400
+    taxonomy; ended-session gate enforced in the `updateMany` where). Repo's
+    first 409. Gate-1 decisions: no `sortOrder` column (input order survives
+    only in the start response — M4-T5 picks a deterministic order), no
+    `Task.status` writes in this task. Known limit: concurrent double-start
+    race is advisory-only (documented in the module, untestable in the mock
+    harness).
   - accept:
     - `POST /api/sessions` creates the `Session`, one `SessionTask` per task, and an open `SessionSegment` for the first task, in a single transaction.
     - All referenced tasks are verified to belong to the caller; a foreign taskId fails the whole request with `404` and creates nothing.
     - Starting a session while another is open returns `409` rather than creating a second open session.
 
-- [ ] **M4-T3 — Segment switching route**
+- [x] **M4-T3 — Segment switching route** — done 2026-11-17, commit on branch
+      `m4-t3` (worktree `../mise-planner-wt-m4-t3`), awaiting merge
   - depends-on: M4-T2
-  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`
+  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`, `apps/api/src/routes/sessions.test.ts`
+  - note: same-task switch is a documented no-op (200, zero writes — UI
+    double-tap cannot create zero-length segments). Close is write-time gated
+    (`endedAt: null` + `session: { userId, endedAt: null }`, `count 0` → 409);
+    an open session with no open segment self-heals (create only). Gate-1
+    decisions: self-heal over 409; relation gate on the close.
+  - carry into M4-T4 (reviewer finding): the self-heal create has no
+    write-time gate on `session.endedAt` — unreachable until an end route
+    exists, but end racing a switch could orphan an open segment. M4-T4 must
+    take a session row lock or re-check `endedAt: null` after its writes.
   - accept:
     - `POST /api/sessions/:id/switch` closes the open segment with `endedAt` and opens one for the new task, atomically; exactly one segment is open afterward.
     - Switching to a task not in the session returns `400`; switching in an ended session returns `409`.
     - Tests assert segment timestamps are contiguous (previous `endedAt` equals next `startedAt`).
 
-- [ ] **M4-T4 — Session end: outcomes, notes, even-split fallback**
+- [x] **M4-T4 — Session end: outcomes, notes, even-split fallback** — done
+      2026-11-21, commit on branch `m4-t4` (worktree
+      `../mise-planner-wt-m4-t4`), awaiting merge
   - depends-on: M4-T3
-  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`
+  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.ts`, `apps/api/src/routes/sessions.test.ts`
+  - note: outcome set must equal the session's task set (field-level 400
+    before any write). `PARTIAL` → `Task.status IN_PROGRESS` (product call:
+    partially-worked is by definition in progress). Even-split requires the
+    lone segment to be open; a lone closed segment ends untouched. M4-T3
+    carry-over closed: gated session stamp as row lock, close-all gated on
+    `startedAt <= now`, self-heal no-op gate, backwards-clock clamp to
+    session start, and a final in-transaction probe — no commit leaves an
+    ended session with an open segment; lost races surface as `409`. The
+    probe is a read: it protects only while every segment insert stays
+    write-time gated.
+  - carry into M4-T7: the end route's `409` carries no detail — the end
+    dialog must disambiguate "retry" from "already ended" via its own
+    active-session read.
   - accept:
     - `POST /api/sessions/:id/end` closes the open segment, sets `Session.endedAt`, and records `outcome` + `note` per `SessionTask`.
     - If no switch ever occurred and the session had multiple tasks, elapsed time is split evenly into one segment per task; the single-task case keeps its one segment unchanged.
     - Tasks marked `DONE` update the underlying `Task.status`; ending an already-ended session returns `409`.
 
-- [ ] **M4-T5 — Active session resume and prior "where I left off" notes**
+- [x] **M4-T5 — Active session resume and prior "where I left off" notes** —
+      done 2026-11-22, commit `e69a78c` on branch `m4-t5` (worktree
+      `../mise-planner-wt-m4-t5`), awaiting merge
   - depends-on: M4-T4
-  - files: `apps/api/src/routes/sessions.ts`, `apps/api/src/services/sessions.ts`
+  - files: `apps/api/src/routes/sessions.ts`, `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.test.ts`
+  - note: `lastNote` is populated only by `GET /active` (gate-1 scope call);
+    start/switch/extend responses keep `lastNote: null`, so the timer screen
+    must call `/active` after start to show prior notes. A note-less recent
+    session does not shadow an older noted one (`note: { not: null }` filter).
+    Open-session probe orders by `startedAt desc` for a deterministic resume
+    if the documented concurrent-start race ever fires. 204 (not JSON null)
+    when nothing is open; web maps it to null.
+  - carry into M4-T6: client must fetch `/active` right after session start
+    for the "where I left off" display (start response carries nulls).
+  - carry (low, someday): prior-note read is unbounded and sorts on
+    unindexed `session.endedAt`; a `take`/narrower select is the lever if
+    `SessionTask` ever grows. Transaction docstrings overstate snapshot
+    isolation under READ COMMITTED (same pre-existing wording in
+    `readActiveSession`).
   - accept:
     - `GET /api/sessions/active` returns the open session with server `startedAt`, `plannedMin`, tasks, and the currently open segment — enough to rebuild the timer after a refresh.
     - Each task in the payload includes the most recent prior-session `note` for that task, or `null`.
     - Returns `204`/null cleanly when no session is open.
 
-- [ ] **M4-T6 — Web Pomodoro timer screen**
+- [x] **M4-T6 — Web Pomodoro timer screen** — done 2026-11-24, commit
+      `5e9fd10` on branch `m4-t6` (worktree `../mise-planner-wt-m4-t6`),
+      awaiting merge
   - depends-on: M4-T5
-  - files: `apps/web/src/pages/Focus.tsx`, `apps/web/src/components/Timer.tsx`, `apps/web/src/api/sessions.ts`
+  - files: `apps/web/src/pages/Focus.tsx`, `apps/web/src/components/Timer.tsx`, `apps/web/src/api/sessions.ts` (also `apps/web/src/components/timerClock.ts`, `apps/web/src/App.tsx`)
+  - note: `remainingMs` lives in `components/timerClock.ts` (react-refresh
+    lint forbids non-component exports from component files; same pattern as
+    `authContext.ts`). One shared in-flight guard covers start/switch/extend —
+    review caught a stale-response race between concurrent switch and extend.
+    Setup picker caps at 20 tasks mirroring `SESSION_TASKS_MAX`. Nav dot state
+    is a single `/active` read in `AppShell` on mount, no polling. End button
+    ships disabled — finish flow is M4-T7.
+  - carry into M4-T7: wire the end dialog to `Focus`'s `onEnd` prop and the
+    already-exported `endSession` in `apps/web/src/api/sessions.ts` (unused
+    and untested until then).
   - accept:
     - Countdown is computed client-side from the server `startedAt`, so a refresh or tab restore shows the correct remaining time.
     - Task switcher calls the switch route and highlights the active task; extend adds time without creating a new session.
     - Prior "where I left off" note is visible for each task at session start.
 
-- [ ] **M4-T7 — Web end-of-session outcome and notes modal**
+- [x] **M4-T7 — Web end-of-session outcome and notes modal** — done 2026-11-30,
+      commit `d256304` on branch `m4-t7`, awaiting merge
   - depends-on: M4-T6
-  - files: `apps/web/src/components/SessionEndDialog.tsx`
+  - files: `apps/web/src/components/SessionEndDialog.tsx` (+ tests),
+    `apps/web/src/components/messageClasses.ts`, `apps/web/src/pages/Focus.tsx`,
+    `apps/web/src/components/Timer.tsx` (`onExpiredChange`)
+  - note: dialog stays mounted per session (`key={session.id}`) so answers
+    survive cancel/reopen; `onSubmit` returns a boolean so a hand-off the
+    parent refuses never latches the double-submit guard; success and 409
+    both settle to setup (409 adds a notice) and clear session-scoped state
+    (`picked`, `expired`, errors). Even-split inferred client-side from
+    `openSegment.startedAt === session.startedAt`. Live keyboard/visual pass
+    done by Savan (Tab trap unverifiable in jsdom).
+  - follow-ups queued below: extend-from-now when expired; server-side task
+    status check on session start.
   - accept:
     - On timer completion or manual stop, each session task gets a done/partial/not-started choice and an optional note; submit calls the end route once.
     - If no task switching occurred with multiple tasks, the UI explains the even-split fallback before submitting.
+
+- [x] **M4-T8 — Extend means "from now" once the timer has expired** — done 2026-11-30, merged `261c427` (ticked by master session)
+  - depends-on: M4-T7
+  - files: `apps/web/src/pages/Focus.tsx`, `apps/web/src/pages/Focus.test.tsx`
+  - why: today "Add 10 min" raises the planned total, so overrun eats the
+    extension (expired 3 min ago → 7 min on the clock; overrun past 10 min →
+    the button visibly does nothing). Client-only fix: when expired, send
+    `plannedMin = ceil(elapsedMin) + added` — the extend route already accepts
+    any larger total.
+  - accept:
+    - Pressing an extend button while expired always yields the full added
+      time on the clock; the pre-expiry behavior (raise the total) is
+      unchanged.
+    - A test covers the overrun case, including overrun longer than the
+      extension.
+
+- [x] **M4-T9 — Session start rejects non-open tasks (defense in depth)** — done 2026-11-30, merged `9e7cea1` (ticked by master session)
+  - depends-on: M4-T2
+  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/routes/sessions.test.ts`
+  - why: the start service validates task ownership but not status, so a
+    stale client could open a session on a completed task (found during
+    M4-T7 review; the web client can no longer produce that payload).
+  - accept:
+    - `POST /api/sessions` with any non-open taskId fails the whole request
+      (`400` or `409`, matching the route's existing error taxonomy) and
+      creates nothing.
 
 ---
 
