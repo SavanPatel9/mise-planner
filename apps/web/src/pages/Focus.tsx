@@ -92,6 +92,9 @@ const DURATION_PRESETS = [25, 50, 90] as const;
 /** What the extend buttons add to the session's current total. */
 const EXTEND_STEPS = [10, 25] as const;
 
+/** Why every extend step has gone dead: the server's ceiling, not a fault. */
+const EXTEND_CAPPED = `No more time can be added — a session tops out at ${String(PLANNED_MIN_MAX)} minutes.`;
+
 /**
  * The statuses worth working through: a done or dropped task is not what a
  * session is for, and the picker filters the one `GET /api/tasks` read rather
@@ -161,14 +164,30 @@ function sessionRowLabel(task: SessionTaskDto, isActive: boolean): string {
  * `startedAt` against the same clock the countdown reads, and ceiled so the
  * clock shows at least the full added time. At the exact moment of expiry
  * both arithmetics agree, and `<= 0` keeps that press on the from-now
- * branch. Module-level because it reads the wall clock, which a component
- * body may not.
+ * branch.
+ *
+ * Pure in `now`, so the extend buttons' disabled state can render from the
+ * same arithmetic the press would send: a predicate on the raw `plannedMin`
+ * would leave a button enabled in deep overrun whose press the handler then
+ * refuses — a button that visibly does nothing, the very bug the from-now
+ * total exists to fix.
  */
-function extendedTotal(current: ActiveSessionDto, added: number): number {
-  const now = Date.now();
+function extendedTotal(
+  current: ActiveSessionDto,
+  added: number,
+  now: number,
+): number {
   return remainingMs(current.startedAt, current.plannedMin, now) <= 0
     ? Math.ceil((now - Date.parse(current.startedAt)) / 60_000) + added
     : current.plannedMin + added;
+}
+
+/**
+ * The press-time entry to that arithmetic. Module-level because it reads the
+ * wall clock, which a component body may not.
+ */
+function extendedTotalNow(current: ActiveSessionDto, added: number): number {
+  return extendedTotal(current, added, Date.now());
 }
 
 /**
@@ -224,6 +243,12 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   const [expired, setExpired] = useState(false);
   // Set by the 409 on end, so the picker can say why the session vanished.
   const [endedElsewhere, setEndedElsewhere] = useState(false);
+  // Where "now" is for the extend buttons' disabled state. Pre-expiry the
+  // prospective totals read only `plannedMin`, so this can sit still — stale,
+  // it only errs toward "not expired", which is then true. Once the bell
+  // rings the from-now totals grow with the overrun, so the effect below
+  // ticks this until one by one they pass the cap and the steps go dead.
+  const [now, setNow] = useState(() => Date.now());
   const fieldId = useId();
   // The prop as it stood on the first render, so the mount effect below can
   // skip its fetch without taking a changing prop as a dependency.
@@ -298,6 +323,25 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
       sessionRef.current?.focus();
     }
   }, [load.status]);
+
+  useEffect(() => {
+    if (!expired || openSession === null) {
+      return;
+    }
+
+    // No catch-up before the first tick: the render that flipped `expired`
+    // read a `now` from before the crossing, but at the crossing the two
+    // arithmetics agree, so that render's predicate was right anyway.
+    const tick = setInterval(() => {
+      setNow(Date.now());
+    }, 1000);
+
+    return () => {
+      clearInterval(tick);
+    };
+    // `openSession` by identity: a landed mutation restarts the interval,
+    // which only costs one early tick.
+  }, [expired, openSession]);
 
   const togglePick = (taskId: string) => {
     setMutationError(null);
@@ -415,7 +459,10 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   const handleExtend = (current: ActiveSessionDto, added: number) => {
     // The route takes the new total, not the increment, so a retry cannot
     // stack a second extension; once expired, that total is counted from now.
-    const plannedMin = extendedTotal(current, added);
+    const plannedMin = extendedTotalNow(current, added);
+    // The cap check is a backstop: the button disables itself on the same
+    // arithmetic, but off a `now` that ticks once a second — a press can land
+    // in the sliver where the overrun has just carried the total past 600.
     if (pending !== null || plannedMin > PLANNED_MIN_MAX) {
       return;
     }
@@ -794,14 +841,16 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
                   onClick={() => {
                     handleExtend(openSession, step);
                   }}
-                  // Never disabled for a finished countdown — extending is
-                  // exactly what "time's up" offers — only for a total the
-                  // server would refuse, or while any session mutation is in
-                  // flight: this total is read off the session, so it is stale
-                  // until an unanswered switch or extend has landed.
+                  // Never disabled merely for a finished countdown —
+                  // extending is exactly what "time's up" offers — only for
+                  // a total the server would refuse, computed with the same
+                  // from-now arithmetic a press would send, or while any
+                  // session mutation is in flight: that total reads the
+                  // session, so it is stale until an unanswered switch or
+                  // extend has landed.
                   disabled={
                     pending !== null ||
-                    openSession.plannedMin + step > PLANNED_MIN_MAX
+                    extendedTotal(openSession, step, now) > PLANNED_MIN_MAX
                   }
                   className={ACTION_BUTTON_CLASSES}
                 >
@@ -823,6 +872,13 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
                 End session
               </button>
             </div>
+
+            {/* The smallest step refused means every step is: say why the
+                buttons went dead rather than leave them mute. */}
+            {extendedTotal(openSession, EXTEND_STEPS[0], now) >
+            PLANNED_MIN_MAX ? (
+              <p className="mt-2 text-xs text-slate-600">{EXTEND_CAPPED}</p>
+            ) : null}
           </section>
 
           <section

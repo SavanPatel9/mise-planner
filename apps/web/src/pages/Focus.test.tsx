@@ -1303,6 +1303,94 @@ describe("Focus time's up", () => {
     expect(digits()).toBe("10:00");
   });
 
+  it("disables both extends once the overrun is past the cap", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(601),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("0:00");
+
+    // ceil(601 elapsed) + 10 is already past 600: an enabled button here
+    // would be one whose press the handler silently refuses.
+    const addTen = screen.getByRole("button", { name: "Add 10 min" });
+    expect(addTen).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeDisabled();
+    expect(screen.getByText(/tops out at 600 minutes/i)).toBeInTheDocument();
+
+    // Disabled is not merely cosmetic: the tap must not reach the server.
+    fireEvent.click(addTen);
+    expect(callsTo("PATCH", `${SESSIONS}/s1`)).toHaveLength(0);
+  });
+
+  it("keeps extend alive just under the cap, on the from-now total", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(580),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(580),
+          plannedMin: 590,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    // 580 + 10 fits; 580 + 25 is a total the server would refuse — the same
+    // branch split the press itself uses.
+    const addTen = screen.getByRole("button", { name: "Add 10 min" });
+    expect(addTen).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeDisabled();
+
+    fireEvent.click(addTen);
+    await settle();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 590 }),
+      }),
+    );
+    expect(digits()).toBe("10:00");
+  });
+
+  it("retires a step as the overrun grows past what the cap can hold", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(589),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+
+    // Two minutes later the from-now total has crossed 600: the expired
+    // screen's own tick is what carries the button over to disabled.
+    act(() => {
+      vi.advanceTimersByTime(2 * MINUTE);
+    });
+
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeDisabled();
+  });
+
   it("crosses zero on its own while the screen is open", async () => {
     route({
       [GET_ACTIVE]: ok(
