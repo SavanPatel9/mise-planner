@@ -1194,6 +1194,115 @@ describe("Focus time's up", () => {
     expect(screen.queryByText(/time's up/i)).not.toBeInTheDocument();
   });
 
+  it("extends from now once expired, so the full added time is on the clock", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(28),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(28),
+          plannedMin: 38,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("0:00");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    // ceil(28 elapsed) + 10, not 25 + 10: raising the old total would let
+    // the 3-minute overrun eat the extension down to 7:00.
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 38 }),
+      }),
+    );
+    expect(digits()).toBe("10:00");
+  });
+
+  it("still yields the full added time when the overrun outruns it", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(40),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(40),
+          plannedMin: 50,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("0:00");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    // 15 minutes over on a 25-minute session: the old arithmetic would ask
+    // for 35 total — already behind the clock, a button that does nothing.
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 50 }),
+      }),
+    );
+    expect(digits()).toBe("10:00");
+  });
+
+  it("is deterministic at exactly zero remaining", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(25),
+          plannedMin: 25,
+          tasks: ONE_TASK,
+        }),
+      ),
+      [extendKey("s1")]: ok(
+        session({
+          startedAt: startedMinutesAgo(25),
+          plannedMin: 35,
+          tasks: ONE_TASK,
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(digits()).toBe("0:00");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+
+    // Zero remaining takes the from-now branch (`<= 0`), where the two
+    // arithmetics agree: ceil(25 elapsed) + 10 and 25 + 10 are both 35 — the
+    // boundary press cannot land anywhere but 10:00.
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1`,
+      expect.objectContaining({
+        method: "PATCH",
+        body: JSON.stringify({ plannedMin: 35 }),
+      }),
+    );
+    expect(digits()).toBe("10:00");
+  });
+
   it("crosses zero on its own while the screen is open", async () => {
     route({
       [GET_ACTIVE]: ok(

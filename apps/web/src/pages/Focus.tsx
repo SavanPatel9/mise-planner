@@ -19,6 +19,7 @@ import { listTasks } from "../api/tasks";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
 import { SessionEndDialog } from "../components/SessionEndDialog";
 import { Timer } from "../components/Timer";
+import { remainingMs } from "../components/timerClock";
 
 interface FocusProps {
   /**
@@ -149,6 +150,25 @@ function sessionRowLabel(task: SessionTaskDto, isActive: boolean): string {
     parts.push(`Where you left off: ${task.lastNote}`);
   }
   return parts.join(", ");
+}
+
+/**
+ * The total an extend asks the server for. Before the bell it is simply the
+ * current total plus the step. Once the countdown is at zero or past it,
+ * "add" means from now: raising the old total would let the overrun eat the
+ * extension (or swallow it entirely), so the total becomes the time already
+ * spent plus the added minutes — elapsed derived from the server's
+ * `startedAt` against the same clock the countdown reads, and ceiled so the
+ * clock shows at least the full added time. At the exact moment of expiry
+ * both arithmetics agree, and `<= 0` keeps that press on the from-now
+ * branch. Module-level because it reads the wall clock, which a component
+ * body may not.
+ */
+function extendedTotal(current: ActiveSessionDto, added: number): number {
+  const now = Date.now();
+  return remainingMs(current.startedAt, current.plannedMin, now) <= 0
+    ? Math.ceil((now - Date.parse(current.startedAt)) / 60_000) + added
+    : current.plannedMin + added;
 }
 
 /**
@@ -394,8 +414,8 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
 
   const handleExtend = (current: ActiveSessionDto, added: number) => {
     // The route takes the new total, not the increment, so a retry cannot
-    // stack a second extension.
-    const plannedMin = current.plannedMin + added;
+    // stack a second extension; once expired, that total is counted from now.
+    const plannedMin = extendedTotal(current, added);
     if (pending !== null || plannedMin > PLANNED_MIN_MAX) {
       return;
     }
