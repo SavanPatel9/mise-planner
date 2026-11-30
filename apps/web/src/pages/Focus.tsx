@@ -1,5 +1,6 @@
 import type {
   ActiveSessionDto,
+  EndSessionInput,
   SessionTaskDto,
   Task,
   TaskStatus,
@@ -8,12 +9,15 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { ApiRequestError } from "../api/client";
 import {
+  endSession,
   extendSession,
   getActiveSession,
   startSession,
   switchTask,
 } from "../api/sessions";
 import { listTasks } from "../api/tasks";
+import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
+import { SessionEndDialog } from "../components/SessionEndDialog";
 import { Timer } from "../components/Timer";
 
 interface FocusProps {
@@ -29,9 +33,10 @@ interface FocusProps {
    */
   onSessionChange: (session: ActiveSessionDto | null) => void;
   /**
-   * The finish flow, which M4-T7 fills in. Until then the End button is
-   * disabled and this is never called; it exists so landing that dialog is a
-   * wiring change here rather than a new prop through the shell.
+   * Called once a session has finished and this screen has settled back onto
+   * the picker — after the end request, and after the 409 that means it was
+   * already finished somewhere else. The shell ignores it today; it exists so
+   * an end-of-day handoff is a wiring change there rather than a new prop.
    */
   onEnd?: () => void;
 }
@@ -47,19 +52,20 @@ type LoadState =
   | { status: "setup"; tasks: Task[] }
   | { status: "active"; session: ActiveSessionDto };
 
-/** Which of the three session mutations is unanswered — only ever one. */
-type Pending = "start" | "switch" | "extend";
+/** Which of the four session mutations is unanswered — only ever one. */
+type Pending = "start" | "switch" | "extend" | "end";
 
 const LOAD_FAILED = "Couldn't load your session. Please reload the page.";
 const START_FAILED = "Couldn't start the session. Please try again.";
 const SWITCH_FAILED = "Couldn't switch tasks. Please try again.";
 const EXTEND_FAILED = "Couldn't add the time. Please try again.";
+const END_FAILED = "Couldn't end the session. Please try again.";
 const RATE_LIMITED =
   "Too many requests right now — give it a moment and try again.";
 const NO_TASKS_PICKED = "Pick at least one task to work through.";
 const NOTHING_OPEN = "Nothing open to work on — add a task on Today first.";
-/** Mentions no dialog by name: M4-T7 is what replaces this line. */
-const END_HINT = "Wrapping up with outcomes and notes is coming next.";
+/** The 409 on end: the session is gone, and that is all there is to say. */
+const ENDED_ELSEWHERE = "That session was already wrapped up somewhere else.";
 
 /**
  * The server's own ceiling on `plannedMin`, mirrored from
@@ -103,8 +109,6 @@ const ACTION_BUTTON_CLASSES =
   "rounded-md border border-slate-400 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-white";
 const SESSION_ROW_CLASSES =
   "block w-full px-4 py-3 text-left hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
-const ALERT_CLASSES =
-  "rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900";
 
 /**
  * Both row buttons below carry an explicit label rather than leaning on their
@@ -189,6 +193,17 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   // One message slot for whichever request failed last; each new one clears it
   // so the copy always describes the latest attempt.
   const [mutationError, setMutationError] = useState<string | null>(null);
+  // Whether the finish dialog is showing. It stays mounted either way, so the
+  // outcomes and notes typed into it survive a cancel.
+  const [endOpen, setEndOpen] = useState(false);
+  // An end failure belongs inside the dialog, where the answers still are —
+  // not in the slot above, which the screen behind it renders.
+  const [endError, setEndError] = useState<string | null>(null);
+  // Whether the countdown has run out, as the Timer reports it: what turns the
+  // finish button prominent. Nothing opens the dialog but a click.
+  const [expired, setExpired] = useState(false);
+  // Set by the 409 on end, so the picker can say why the session vanished.
+  const [endedElsewhere, setEndedElsewhere] = useState(false);
   const fieldId = useId();
   // The prop as it stood on the first render, so the mount effect below can
   // skip its fetch without taking a changing prop as a dependency.
@@ -285,9 +300,11 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
     }
 
     // Every submit speaks for itself: both message slots are cleared before
-    // any validation can return early.
+    // any validation can return early, and so is the line explaining where the
+    // last session went — this one is about the session being started.
     setMutationError(null);
     setMinutesError(null);
+    setEndedElsewhere(false);
 
     if (picked.length === 0) {
       setMutationError(NO_TASKS_PICKED);
@@ -399,6 +416,72 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   };
 
   /**
+   * Answers the dialog with whether the end request was actually started, so a
+   * submit this guard turns away is not mistaken there for one in flight.
+   */
+  const handleEnd = (
+    current: ActiveSessionDto,
+    input: EndSessionInput,
+  ): boolean => {
+    if (pending !== null) {
+      return false;
+    }
+
+    setMutationError(null);
+    setEndError(null);
+    setPending("end");
+
+    void (async () => {
+      try {
+        let alreadyEnded = false;
+        try {
+          await endSession(current.id, input);
+        } catch (error) {
+          if (!(error instanceof ApiRequestError) || error.status !== 409) {
+            throw error;
+          }
+          // The session was finished somewhere else (another tab, a screen
+          // left behind). There is nothing left to record, so this lands on
+          // the picker exactly as a successful end does — with a line saying
+          // what happened, rather than an error the user cannot act on.
+          alreadyEnded = true;
+        }
+
+        // The session is over either way, so the picker's tasks are read
+        // again: their statuses are what the outcomes just changed. A failed
+        // read is not worth keeping the dialog open for — an empty picker
+        // still tells the truth that no session is running.
+        const tasks = await listTasks().catch(() => []);
+        setEndedElsewhere(alreadyEnded);
+        setEndOpen(false);
+        // The bell belonged to the session that just ended: left standing, the
+        // next session's first render would offer to finish a fresh clock.
+        setExpired(false);
+        // The picks belonged to it too, and the outcomes just taken may have
+        // closed some of those tasks: kept, a task now filtered out of the
+        // picker would still be in the next start's `taskIds`, with no row left
+        // to unpick it from.
+        setPicked([]);
+        setLoad({
+          status: "setup",
+          tasks: tasks.filter((task) => OPEN_STATUSES.includes(task.status)),
+        });
+        // The session has settled; the effect above has already reported the
+        // open session as null.
+        onEnd?.();
+      } catch (error: unknown) {
+        // Inside the dialog, which stays open with every answer intact: the
+        // next submit is the retry.
+        setEndError(mutationErrorCopy(error, END_FAILED));
+      } finally {
+        setPending(null);
+      }
+    })();
+
+    return true;
+  };
+
+  /**
    * Which task the clock is on: the pending tap first, then the server's open
    * segment, and the session's first task as the last resort — `openSegment`
    * is reachable as `null` in the window around an end request, and a session
@@ -411,6 +494,19 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
         openSession.openSegment?.taskId ??
         openSession.tasks[0]?.taskId ??
         null);
+
+  /**
+   * Whether the server will fall back to splitting this session's time evenly,
+   * which is what it does when a multi-task session recorded no switch at all.
+   * The DTO carries only the open segment, so "no switch yet" is that segment
+   * still being the one the session opened with: same `startedAt`.
+   */
+  const evenSplit =
+    openSession !== null &&
+    openSession.tasks.length >= 2 &&
+    openSession.openSegment !== null &&
+    Date.parse(openSession.openSegment.startedAt) ===
+      Date.parse(openSession.startedAt);
 
   const firstPickedTitle =
     load.status === "setup"
@@ -440,6 +536,15 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
       {load.status === "failed" ? (
         <p role="alert" className={`mt-6 ${ALERT_CLASSES}`}>
           {LOAD_FAILED}
+        </p>
+      ) : null}
+
+      {/* Why the session the user was running is not here any more. Announced
+          on insertion, since the swap back to the picker leaves focus with
+          nothing of the running session to read. */}
+      {load.status === "setup" && endedElsewhere ? (
+        <p role="alert" className={`mt-6 ${NOTICE_CLASSES}`}>
+          {ENDED_ELSEWHERE}
         </p>
       ) : null}
 
@@ -639,10 +744,27 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
             <Timer
               startedAt={openSession.startedAt}
               plannedMin={openSession.plannedMin}
+              onExpiredChange={setExpired}
             />
             <p className="mt-2 text-xs text-slate-600">
               Planned: {openSession.plannedMin} minutes.
             </p>
+
+            {/* The bell's call to action, and only ever a button: nothing on
+                this screen opens the finish dialog on its own, so a session
+                left running past its time is still the user's to extend. */}
+            {expired ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setEndOpen(true);
+                }}
+                disabled={pending !== null}
+                className="mt-3 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-slate-900"
+              >
+                Finish session
+              </button>
+            ) : null}
 
             <div className="mt-3 flex flex-wrap items-center gap-2">
               {EXTEND_STEPS.map((step) => (
@@ -667,24 +789,20 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
                 </button>
               ))}
 
-              {/* Present from the start so the screen does not grow a new
-                  control later; M4-T7 is what enables it. */}
+              {/* Finishing early, alongside the extends: the same dialog the
+                  bell's button opens. Dead only while another session
+                  mutation is unanswered, as those buttons are. */}
               <button
                 type="button"
-                onClick={onEnd}
-                disabled
-                aria-describedby={`${fieldId}-end-hint`}
+                onClick={() => {
+                  setEndOpen(true);
+                }}
+                disabled={pending !== null}
                 className={ACTION_BUTTON_CLASSES}
               >
                 End session
               </button>
             </div>
-            <p
-              id={`${fieldId}-end-hint`}
-              className="mt-2 text-xs text-slate-500"
-            >
-              {END_HINT}
-            </p>
           </section>
 
           <section
@@ -757,6 +875,25 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
               })}
             </ul>
           </section>
+
+          {/* Mounted for as long as the session is, so cancelling hides it
+              without throwing away what was typed into it. Keyed by the
+              session, so the next one cannot inherit those answers. */}
+          <SessionEndDialog
+            key={openSession.id}
+            open={endOpen}
+            tasks={openSession.tasks}
+            evenSplit={evenSplit}
+            submitting={pending === "end"}
+            error={endError}
+            onCancel={() => {
+              setEndOpen(false);
+              // The message described an attempt the user has walked away
+              // from; the answers it was about are the dialog's to keep.
+              setEndError(null);
+            }}
+            onSubmit={(input) => handleEnd(openSession, input)}
+          />
         </>
       ) : null}
 

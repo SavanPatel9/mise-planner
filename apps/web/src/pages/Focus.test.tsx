@@ -1,4 +1,9 @@
-import type { ActiveSessionDto, SessionTaskDto, Task } from "@mise/shared";
+import type {
+  ActiveSessionDto,
+  EndedSessionDto,
+  SessionTaskDto,
+  Task,
+} from "@mise/shared";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -17,6 +22,7 @@ const LIST_TASKS = `GET ${TASKS}`;
 const START = `POST ${SESSIONS}`;
 const switchKey = (id: string) => `POST ${SESSIONS}/${id}/switch`;
 const extendKey = (id: string) => `PATCH ${SESSIONS}/${id}`;
+const endKey = (id: string) => `POST ${SESSIONS}/${id}/end`;
 
 /** Fixed "now"; every `startedAt` fixture is an offset from it. */
 const NOW = Date.parse("2026-11-22T09:30:00.000Z");
@@ -1210,9 +1216,488 @@ describe("Focus time's up", () => {
     expect(digits()).toBe("0:00");
     expect(screen.getByText(/time's up/i)).toBeInTheDocument();
   });
+});
 
-  it("offers the End button from the start, disabled until the finish flow lands", async () => {
+describe("Focus end", () => {
+  const ONE_TASK = [sessionTask({ taskId: "t1", title: "Write spec" })];
+  const TWO_TASKS = [
+    sessionTask({ taskId: "t1", title: "Write spec" }),
+    sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+  ];
+  const OPEN_TASKS = [
+    task({ id: "t1", title: "Write spec" }),
+    task({ id: "t2", title: "Sharpen knives" }),
+  ];
+
+  /** The end route's answer; nothing on this screen reads its body. */
+  const ended = (tasks: SessionTaskDto[]): EndedSessionDto => ({
+    id: "s1",
+    plannedMin: 25,
+    startedAt: new Date(NOW).toISOString(),
+    endedAt: new Date(NOW).toISOString(),
+    tasks,
+    segments: tasks.map((entry, index) => ({
+      id: `seg${String(index + 1)}`,
+      taskId: entry.taskId,
+      startedAt: new Date(NOW).toISOString(),
+      endedAt: new Date(NOW).toISOString(),
+    })),
+  });
+
+  const open = () => {
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+  };
+
+  /** One task's block in the dialog: a fieldset whose legend is its title. */
+  const taskGroup = (title: string) =>
+    screen.getByRole("group", { name: title });
+
+  const choose = (title: string, outcome: string) => {
+    fireEvent.click(
+      within(taskGroup(title)).getByRole("radio", { name: outcome }),
+    );
+  };
+
+  const outcomeRadio = (title: string, outcome: string) =>
+    within(taskGroup(title)).getByRole("radio", { name: outcome });
+
+  const noteField = (title: string) =>
+    within(taskGroup(title)).getByRole("textbox", {
+      name: "Where did you leave off? (optional)",
+    });
+
+  const writeNote = (title: string, text: string) => {
+    fireEvent.change(noteField(title), { target: { value: text } });
+  };
+
+  const submitButton = () =>
+    screen.getByRole("button", {
+      name: /save and end session|ending session/i,
+    });
+
+  /** The body of the one end request, parsed — the payload under test. */
+  const endPayload = (): unknown => {
+    const calls = callsTo("POST", `${SESSIONS}/s1/end`);
+    expect(calls).toHaveLength(1);
+
+    return JSON.parse(String(calls[0]?.[1]?.body ?? "null"));
+  };
+
+  it("keeps the submit dead until every task has an outcome", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    open();
+
+    expect(
+      screen.getByRole("heading", { name: "How did this session go?" }),
+    ).toBeInTheDocument();
+    expect(submitButton()).toBeDisabled();
+
+    choose("Write spec", "Done");
+
+    // One of two answered is still not an answer for the session.
+    expect(submitButton()).toBeDisabled();
+    expect(submitButton()).toHaveAccessibleDescription(
+      "Pick an outcome for every task to finish.",
+    );
+
+    choose("Sharpen knives", "Not started");
+
+    expect(submitButton()).toBeEnabled();
+    expect(
+      screen.queryByText("Pick an outcome for every task to finish."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("sends an outcome for every task in the session and leaves a blank note out", async () => {
     const onEnd = vi.fn();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [LIST_TASKS]: ok([]),
+      [endKey("s1")]: ok(ended(TWO_TASKS)),
+    });
+
+    await renderFocus({ onEnd });
+    open();
+
+    choose("Write spec", "Partial");
+    writeNote("Write spec", "  stopped at the appendix  ");
+    choose("Sharpen knives", "Done");
+    // Whitespace is not a note: the route trims and then refuses an empty one,
+    // so this task's entry must carry no `note` key at all.
+    writeNote("Sharpen knives", "   ");
+    fireEvent.click(submitButton());
+    await settle();
+
+    expect(endPayload()).toEqual({
+      tasks: [
+        { taskId: "t1", outcome: "PARTIAL", note: "stopped at the appendix" },
+        { taskId: "t2", outcome: "DONE" },
+      ],
+    });
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops the note at the server's 2000-character ceiling and counts down to it", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })) });
+
+    await renderFocus();
+    open();
+
+    expect(noteField("Write spec")).toHaveAttribute("maxlength", "2000");
+    // Quiet while the cap is far away, rather than counting from the first
+    // keystroke.
+    expect(
+      within(taskGroup("Write spec")).queryByText(/characters left\./),
+    ).not.toBeInTheDocument();
+
+    writeNote("Write spec", "x".repeat(1900));
+
+    expect(
+      within(taskGroup("Write spec")).getByText("100 characters left."),
+    ).toBeInTheDocument();
+    expect(noteField("Write spec")).toHaveAccessibleDescription(
+      "100 characters left.",
+    );
+  });
+
+  it("warns that the time will be split evenly when no switch was recorded", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    open();
+
+    expect(
+      screen.getByText(
+        "No task switches were recorded, so this session's time is split evenly across its tasks.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing about an even split for a single-task session", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })) });
+
+    await renderFocus();
+    open();
+
+    // Nothing to split: one task gets the session's whole time either way.
+    expect(screen.queryByText(/split evenly/i)).not.toBeInTheDocument();
+  });
+
+  it("says nothing about an even split once a switch has moved the segment", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          startedAt: startedMinutesAgo(10),
+          tasks: TWO_TASKS,
+          // A segment that opened after the session did: a switch happened, so
+          // the server has real per-task time to divide.
+          openSegment: {
+            id: "seg2",
+            taskId: "t2",
+            startedAt: startedMinutesAgo(4),
+            endedAt: null,
+          },
+        }),
+      ),
+    });
+
+    await renderFocus();
+    open();
+
+    expect(screen.queryByText(/split evenly/i)).not.toBeInTheDocument();
+  });
+
+  it("ends the session once however many times the submit is clicked", async () => {
+    const end = deferred();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok([]),
+      [endKey("s1")]: () => end.promise,
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Done");
+
+    // Both taps in one act, so the second lands before React has had a chance
+    // to re-render the button as disabled — the impatient double tap, which the
+    // disabled attribute alone does not catch.
+    const button = submitButton();
+    act(() => {
+      fireEvent.click(button);
+      fireEvent.click(button);
+    });
+
+    // A double tap must not record the session twice; the in-flight label is
+    // what explains the second one away.
+    expect(callsTo("POST", `${SESSIONS}/s1/end`)).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Ending session…" }),
+    ).toBeDisabled();
+
+    await act(async () => {
+      end.resolve(jsonResponse(200, ended(ONE_TASK)));
+      await end.promise;
+    });
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/end`)).toHaveLength(1);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("keeps the answers in the dialog when the end fails, and lets the retry through", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [LIST_TASKS]: ok([]),
+      [endKey("s1")]: sequence(
+        json(500, { error: "Internal error" }),
+        ok(ended(TWO_TASKS)),
+      ),
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Done");
+    writeNote("Write spec", "spec is filed");
+    choose("Sharpen knives", "Partial");
+    fireEvent.click(submitButton());
+    await settle();
+
+    expect(
+      within(screen.getByRole("dialog")).getByRole("alert"),
+    ).toHaveTextContent("Couldn't end the session. Please try again.");
+    // Nothing retyped for the retry: the outcomes and the note are still there.
+    expect(outcomeRadio("Write spec", "Done")).toBeChecked();
+    expect(outcomeRadio("Sharpen knives", "Partial")).toBeChecked();
+    expect(noteField("Write spec")).toHaveValue("spec is filed");
+
+    fireEvent.click(submitButton());
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/end`)).toHaveLength(2);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /tasks for this session/i }),
+    ).toBeInTheDocument();
+  });
+
+  it("ignores Escape while the end is in flight, so the failure lands in the dialog", async () => {
+    const end = deferred();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok([]),
+      [endKey("s1")]: () => end.promise,
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Done");
+    fireEvent.click(submitButton());
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    // There is no cancelling a request already sent, and closing on top of one
+    // would leave its failure with nowhere to be read.
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+
+    await act(async () => {
+      end.resolve(jsonResponse(500, { error: "Internal error" }));
+      await end.promise;
+    });
+    await settle();
+
+    expect(
+      within(screen.getByRole("dialog")).getByRole("alert"),
+    ).toHaveTextContent("Couldn't end the session. Please try again.");
+  });
+
+  it("drops the end failure when the dialog is closed, keeping the answers", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok([]),
+      [endKey("s1")]: json(500, { error: "Internal error" }),
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Partial");
+    writeNote("Write spec", "stopped at the appendix");
+    fireEvent.click(submitButton());
+    await settle();
+
+    expect(
+      within(screen.getByRole("dialog")).getByRole("alert"),
+    ).toHaveTextContent("Couldn't end the session. Please try again.");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    open();
+
+    // The message was about an attempt the user walked away from; the answers
+    // it was about are still what the retry would send.
+    expect(
+      within(screen.getByRole("dialog")).queryByRole("alert"),
+    ).not.toBeInTheDocument();
+    expect(outcomeRadio("Write spec", "Partial")).toBeChecked();
+    expect(noteField("Write spec")).toHaveValue("stopped at the appendix");
+  });
+
+  it("lands on the picker with a line of explanation when the end 409s", async () => {
+    const onEnd = vi.fn();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [endKey("s1")]: json(409, { error: "No open session" }),
+    });
+
+    const { onSessionChange } = await renderFocus({ onEnd });
+    open();
+    choose("Write spec", "Done");
+    fireEvent.click(submitButton());
+    await settle();
+
+    // Already wrapped up elsewhere is not a failure the user can act on: it
+    // settles exactly where a successful end does.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "That session was already wrapped up somewhere else.",
+    );
+    expect(
+      screen.getByRole("heading", { name: /tasks for this session/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the 409's explanation behind once the next start is attempted", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [endKey("s1")]: json(409, { error: "No open session" }),
+      [START]: json(500, { error: "Internal error" }),
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Done");
+    fireEvent.click(submitButton());
+    await settle();
+
+    expect(
+      screen.getByText("That session was already wrapped up somewhere else."),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+    fireEvent.click(startButton());
+    await settle();
+
+    // Whatever the new attempt has to report is the only line about it: the
+    // session that vanished is two sessions ago by now.
+    expect(
+      screen.getByText("Couldn't start the session. Please try again."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("That session was already wrapped up somewhere else."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("clears the picks when a session ends, so a finished task cannot start the next one", async () => {
+    const first = session({ tasks: ONE_TASK });
+    const second = session({
+      id: "s2",
+      tasks: [sessionTask({ taskId: "t2", title: "Sharpen knives" })],
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(first), ok(second)),
+      // The picker's tasks on mount, then what the outcomes left open: "Write
+      // spec" was marked Done, so the re-read no longer carries it.
+      [LIST_TASKS]: sequence(
+        ok(OPEN_TASKS),
+        ok([task({ id: "t2", title: "Sharpen knives" })]),
+      ),
+      [START]: sequence(json(201, first), json(201, second)),
+      [endKey("s1")]: ok(ended(ONE_TASK)),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+    fireEvent.click(startButton());
+    await settle();
+
+    open();
+    choose("Write spec", "Done");
+    fireEvent.click(submitButton());
+    await settle();
+
+    // Back on the picker with nothing held over from the session that ended.
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No tasks picked yet.",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Sharpen knives" }));
+    fireEvent.click(startButton());
+    await settle();
+
+    // The finished task has no row left to unpick it from, so it must not be
+    // in the payload either: the next session is only what was picked for it.
+    const starts = callsTo("POST", SESSIONS);
+    expect(starts).toHaveLength(2);
+    expect(JSON.parse(String(starts[1]?.[1]?.body ?? "null"))).toEqual({
+      plannedMin: 25,
+      taskIds: ["t2"],
+    });
+  });
+
+  it("leaves the session running on cancel, with what was typed still there", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [LIST_TASKS]: ok([]),
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Partial");
+    writeNote("Write spec", "halfway through the appendix");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(callsTo("POST", `${SESSIONS}/s1/end`)).toHaveLength(0);
+
+    // The clock never stopped: cancelling is "not yet", not "ended".
+    expect(digits()).toBe("25:00");
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(digits()).toBe("24:00");
+
+    open();
+
+    expect(outcomeRadio("Write spec", "Partial")).toBeChecked();
+    expect(noteField("Write spec")).toHaveValue("halfway through the appendix");
+  });
+
+  it("closes on Escape without ending the session or losing the answers", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: ONE_TASK })),
+      [LIST_TASKS]: ok([]),
+    });
+
+    await renderFocus();
+    open();
+    choose("Write spec", "Done");
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(callsTo("POST", `${SESSIONS}/s1/end`)).toHaveLength(0);
+    expect(screen.getByText("Time remaining")).toBeInTheDocument();
+
+    open();
+
+    expect(outcomeRadio("Write spec", "Done")).toBeChecked();
+  });
+
+  it("offers the finish button at the bell without opening anything by itself", async () => {
     route({
       [GET_ACTIVE]: ok(
         session({
@@ -1223,13 +1708,44 @@ describe("Focus time's up", () => {
       ),
     });
 
-    await renderFocus({ onEnd });
+    await renderFocus();
 
-    const end = screen.getByRole("button", { name: /end session/i });
-    expect(end).toBeDisabled();
-    expect(end).toHaveAccessibleDescription(/coming next/i);
+    expect(digits()).toBe("0:00");
+    expect(
+      screen.getByRole("button", { name: "Finish session" }),
+    ).toBeEnabled();
+    // Nothing on this screen ends a session on its own, and a session past its
+    // time is still the user's to extend.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add 25 min" })).toBeEnabled();
 
-    fireEvent.click(end);
-    expect(onEnd).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Finish session" }));
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+  });
+
+  it("only offers the finish button once the countdown has run out", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({ startedAt: startedMinutesAgo(24), tasks: ONE_TASK }),
+      ),
+    });
+
+    await renderFocus();
+
+    // Ending early is always on offer; the prominent one belongs to the bell.
+    expect(screen.getByRole("button", { name: "End session" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Finish session" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+
+    expect(
+      screen.getByRole("button", { name: "Finish session" }),
+    ).toBeInTheDocument();
   });
 });

@@ -7,6 +7,13 @@ interface TimerProps {
   startedAt: string;
   /** Planned minutes for that segment; an extend simply raises this. */
   plannedMin: number;
+  /**
+   * Called with the countdown's state on mount and on every change to it: the
+   * crossing into "time's up", and the crossing back out when an extend raises
+   * `plannedMin`. Nothing here acts on it — the bell below is this component's
+   * whole response, and ending stays the parent's.
+   */
+  onExpiredChange?: (expired: boolean) => void;
 }
 
 /** One second, as both the tick period and the display's unit. */
@@ -44,7 +51,7 @@ const TIMES_UP = "Time's up — wrap up or extend.";
  * an extend needs no handling here, since a larger `plannedMin` just makes the
  * derived remaining larger on the next render, bell already rung or not.
  */
-export function Timer({ startedAt, plannedMin }: TimerProps) {
+export function Timer({ startedAt, plannedMin, onExpiredChange }: TimerProps) {
   // The only state in this component: where "now" is. Everything shown is
   // derived from it and the props at render time.
   const [now, setNow] = useState(() => Date.now());
@@ -63,6 +70,13 @@ export function Timer({ startedAt, plannedMin }: TimerProps) {
 
   const remaining = remainingMs(startedAt, plannedMin, now);
   const expired = remaining <= 0;
+
+  useEffect(() => {
+    // Derived, so it is reported from an effect rather than from the tick: an
+    // extend changes it without a tick, and the parent wants the crossing
+    // either way. Repeats are free — the parent's setter is `useState`'s.
+    onExpiredChange?.(expired);
+  }, [expired, onExpiredChange]);
 
   return (
     <div>

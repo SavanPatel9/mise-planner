@@ -191,6 +191,29 @@ describe("Timer time's up", () => {
     expect(digits()).toBe("0:00");
   });
 
+  it("tells the parent when the countdown crosses zero, and not before", () => {
+    const onExpiredChange = vi.fn();
+    render(
+      <Timer
+        startedAt={new Date(NOW).toISOString()}
+        plannedMin={1}
+        onExpiredChange={onExpiredChange}
+      />,
+    );
+
+    // Reported on mount too, so the parent starts out agreeing with the clock
+    // rather than waiting for a crossing that may already have happened.
+    expect(onExpiredChange).toHaveBeenCalledWith(false);
+    expect(onExpiredChange).not.toHaveBeenCalledWith(true);
+
+    tick(59_000);
+    expect(onExpiredChange).not.toHaveBeenCalledWith(true);
+
+    tick(1000);
+
+    expect(onExpiredChange).toHaveBeenLastCalledWith(true);
+  });
+
   it("keeps the digits out of the live region so they aren't read every second", () => {
     render(<Timer startedAt={new Date(NOW).toISOString()} plannedMin={25} />);
 
@@ -227,6 +250,31 @@ describe("Timer extend", () => {
 
     expect(digits()).toBe("10:00");
     expect(bell().textContent).toBe("");
+  });
+
+  it("reports the crossing back out of the bell to the parent", () => {
+    const startedAt = startedMinutesAgo(25);
+    const onExpiredChange = vi.fn();
+    const { rerender } = render(
+      <Timer
+        startedAt={startedAt}
+        plannedMin={25}
+        onExpiredChange={onExpiredChange}
+      />,
+    );
+    expect(onExpiredChange).toHaveBeenLastCalledWith(true);
+
+    rerender(
+      <Timer
+        startedAt={startedAt}
+        plannedMin={35}
+        onExpiredChange={onExpiredChange}
+      />,
+    );
+
+    // No tick is involved: the extend alone has to put the finish button away,
+    // or the parent keeps offering it for a session that is running again.
+    expect(onExpiredChange).toHaveBeenLastCalledWith(false);
   });
 
   it("keeps ticking after an extend", () => {
