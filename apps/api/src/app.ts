@@ -13,6 +13,7 @@ import {
 } from "./middleware/rateLimit.js";
 import { rollover } from "./middleware/rollover.js";
 import { createAuthRouter } from "./routes/auth.js";
+import { createDumpRouter } from "./routes/dump.js";
 import { healthRouter } from "./routes/health.js";
 import { sessionsRouter } from "./routes/sessions.js";
 import { settingsRouter } from "./routes/settings.js";
@@ -99,6 +100,10 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use("/api/tasks", tasksRouter);
   app.use("/api/sessions", sessionsRouter);
   app.use("/api/settings", settingsRouter);
+  // A factory call like the auth router's, because it carries a rate limiter of
+  // its own: each app gets its own parse budget, keyed by user id below the
+  // gate rather than by address.
+  app.use("/api/dump", createDumpRouter());
 
   app.use(notFound);
   app.use(errorHandler);

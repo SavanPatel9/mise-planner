@@ -1,4 +1,7 @@
-// A fixed-window, per-client request limiter with no dependencies and no store.
+// A fixed-window, per-key request limiter with no dependencies and no store.
+// The key is whatever `keyFor` derives: the client address by default (see
+// `clientKey`), the session's user id where a mount asks for a per-user budget
+// (`routes/dump.ts`) — so "per client" below is really "per key".
 //
 // Its one limitation, stated plainly: the counters live in this process's
 // memory. Vercel Functions are ephemeral and horizontally scaled, so a limit
@@ -60,7 +63,9 @@ export interface RateLimitOptions {
   now?: () => number;
   /**
    * Bucket key for a request; defaults to `clientKey`. An override is for
-   * tests and for a future per-user budget, not for widening what is trusted.
+   * tests and for a per-user budget below `requireAuth` (`userIdOf` in
+   * `routes/dump.ts`), not for widening what is trusted — nothing
+   * client-supplied belongs in a key.
    */
   keyFor?: (req: Request) => string;
 }

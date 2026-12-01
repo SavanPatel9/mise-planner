@@ -750,7 +750,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - Dump text, prompts, and API responses are never logged; failures surface a generic error.
     - Tests run against a mocked client and cover a valid parse, a schema-violating response, and an API error.
 
-- [ ] **M5-T2 — Brain-dump parse route**
+- [x] **M5-T2 — Brain-dump parse route** — done 2026-11-30 (on branch `m5-t2`, awaiting human review + merge; live-tested against the real API)
   - depends-on: M5-T1, M2-T5
   - files: `apps/api/src/routes/dump.ts`, `apps/api/src/routes/dump.test.ts`
   - accept:

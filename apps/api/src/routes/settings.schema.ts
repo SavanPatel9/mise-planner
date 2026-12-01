@@ -5,6 +5,8 @@
 import type { DetectTimezoneInput, UpdateSettingsInput } from "@mise/shared";
 import { z } from "zod";
 
+import { isResolvableTimeZone } from "../timezone.js";
+
 /**
  * Long enough for every zone name ICU accepts — the longest canonical one is
  * `America/Argentina/Rio_Gallegos` (30 characters) and the longest alias
@@ -13,23 +15,13 @@ import { z } from "zod";
  */
 const TIMEZONE_MAX_LENGTH = 64;
 
-function isResolvableTimeZone(timeZone: string): boolean {
-  try {
-    new Intl.DateTimeFormat("en-CA", { timeZone });
-
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /**
- * A zone this process can actually measure a day in. The check is the runtime
- * itself rather than a hand-kept list: ICU owns the zone database, so asking
- * `Intl.DateTimeFormat` to accept the name is the only test that agrees with
- * what `services/rollover.ts` will later do with it. A `RangeError` is how ICU
- * reports an unknown zone, which here becomes a schema failure — and so a 400
- * through the validate middleware — rather than a 500 on the next rollover.
+ * A zone this process can actually measure a day in. The check itself lives in
+ * `timezone.ts`, which is also where the readers get their fallback for a
+ * stored zone that stops resolving — so what this endpoint accepts and what a
+ * later request can work with cannot drift apart. An unknown zone becomes a
+ * schema failure here — and so a 400 through the validate middleware — rather
+ * than a 500 on the next rollover.
  *
  * Trimmed and non-empty first, as in `tasks.schema.ts`, since `""` and `"   "`
  * are both `RangeError`s anyway and read better as the empty-string failure.

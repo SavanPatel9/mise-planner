@@ -26,3 +26,23 @@ export interface ParsedTask {
    */
   dueAt: string | null;
 }
+
+/**
+ * Payload for `POST /api/dump/parse`: the morning dump as typed, and nothing
+ * else. The clock and the time zone the parser resolves "by Friday" against are
+ * the server's own and the user's stored `timezone` — deliberately not fields
+ * here, so a client cannot talk the prompt into a different day.
+ */
+export interface ParseDumpInput {
+  text: string;
+}
+
+/**
+ * Body of a successful `POST /api/dump/parse`. Nothing is persisted by that
+ * request: these rows are the preview the user edits, and only the bulk-create
+ * route (M5-T3) writes anything. An object root rather than a bare array, to
+ * leave room for a sibling field later without changing the response shape.
+ */
+export interface ParseDumpResponse {
+  tasks: ParsedTask[];
+}
