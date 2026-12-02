@@ -20,6 +20,9 @@ const db = vi.hoisted(() => ({
   userUpdateMany: vi.fn(),
   findMany: vi.fn(),
   create: vi.fn(),
+  // The bulk route's one statement. Armed below to echo the rows it was given,
+  // so the response is a function of the request rather than a canned list.
+  createManyAndReturn: vi.fn(),
   // The outer client's two transactional statements: never expected to run,
   // since `updateTask` must issue both through the transaction client. Kept
   // distinct from the `tx*` spies below precisely so that can be asserted, and
@@ -39,6 +42,7 @@ vi.mock("@mise/db", () => ({
     task: {
       findMany: db.findMany,
       create: db.create,
+      createManyAndReturn: db.createManyAndReturn,
       updateMany: db.updateMany,
       findFirst: db.findFirst,
       deleteMany: db.deleteMany,
@@ -126,6 +130,34 @@ function taskDto(overrides: Partial<Task> = {}): Task {
   };
 }
 
+/** The id of the n-th row of a bulk create, so request order is checkable. */
+function bulkId(index: number): string {
+  return `${TASK_ID}-bulk-${index}`;
+}
+
+/**
+ * What a `createManyAndReturn` double answers: one row per `data` row, in the
+ * same order, carrying that row's own title and source. Derived rather than
+ * canned — a service that dropped, duplicated or reordered a row would then
+ * show up as a different response body instead of passing on a fixed list.
+ */
+function bulkCreatedRows({
+  data,
+}: {
+  data: { title: string; source: TaskSource }[];
+}): Promise<TaskRow[]> {
+  return Promise.resolve(
+    data.map((row, index) =>
+      taskRow({ id: bulkId(index), title: row.title, source: row.source }),
+    ),
+  );
+}
+
+/** The wire shape of the n-th row `bulkCreatedRows` answers with. */
+function bulkDto(index: number, title: string): Task {
+  return taskDto({ id: bulkId(index), title, source: "DUMP" });
+}
+
 /**
  * What an `updateMany` double answers: 1 when `data` names at least one field,
  * 0 when it names none. Derived rather than hard-coded, because Postgres
@@ -204,6 +236,7 @@ function taskSpies(): Mock[] {
   return [
     db.findMany,
     db.create,
+    db.createManyAndReturn,
     db.updateMany,
     db.findFirst,
     db.deleteMany,
@@ -332,6 +365,7 @@ describe("the tasks router", () => {
     // A test that cares re-arms the one spy it is about.
     db.findMany.mockResolvedValue([]);
     db.create.mockResolvedValue(taskRow());
+    db.createManyAndReturn.mockImplementation(bulkCreatedRows);
     db.deleteMany.mockResolvedValue({ count: 1 });
     db.transaction.mockImplementation(runInTransaction);
     db.txUpdateMany.mockImplementation(updateManyCount);
@@ -521,6 +555,276 @@ describe("the tasks router", () => {
         "title",
       ]);
       expect(db.create).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("bulk creating", () => {
+    const BULK_PATH = "/api/tasks/bulk";
+    /** The schema's own cap (`BULK_TASKS_MAX`), restated here as the boundary. */
+    const BULK_MAX = 50;
+
+    /** A body of `count` distinguishable rows. */
+    function batch(count: number): { tasks: { title: string }[] } {
+      return {
+        tasks: Array.from({ length: count }, (_, index) => ({
+          title: `Task ${index + 1}`,
+        })),
+      };
+    }
+
+    /** The `data` array the last bulk statement was given. */
+    function lastBulkData(): Record<string, unknown>[] {
+      return lastArg<{ data: Record<string, unknown>[] }>(
+        db.createManyAndReturn,
+      ).data;
+    }
+
+    it("stores the batch as one statement, DUMP-sourced, in request order", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { title: "Call the supplier" },
+            {
+              title: "Write the tasting notes",
+              project: "mise",
+              estimateMin: 45,
+              priority: 1,
+              dueAt: DUE_ISO,
+            },
+            { title: "Order shallots" },
+          ],
+        });
+
+      expect(response.status).toBe(201);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      // An object root, not a bare array — `BulkCreateTasksResponse`.
+      expect(response.body).toEqual({
+        tasks: [
+          bulkDto(0, "Call the supplier"),
+          bulkDto(1, "Write the tasting notes"),
+          bulkDto(2, "Order shallots"),
+        ],
+      });
+
+      // One multi-row insert, not a loop of single creates: that is what makes
+      // the batch atomic, and `MANUAL` is the source `create` would record.
+      expect(db.createManyAndReturn).toHaveBeenCalledTimes(1);
+      expect(db.create).not.toHaveBeenCalled();
+      expect(lastBulkData()).toEqual([
+        {
+          userId: USER_ID,
+          title: "Call the supplier",
+          project: undefined,
+          estimateMin: undefined,
+          priority: undefined,
+          dueAt: undefined,
+          source: "DUMP",
+        },
+        {
+          userId: USER_ID,
+          title: "Write the tasting notes",
+          project: "mise",
+          estimateMin: 45,
+          priority: 1,
+          // ISO on the wire, a `Date` in the statement.
+          dueAt: DUE_AT,
+          source: "DUMP",
+        },
+        {
+          userId: USER_ID,
+          title: "Order shallots",
+          project: undefined,
+          estimateMin: undefined,
+          priority: undefined,
+          dueAt: undefined,
+          source: "DUMP",
+        },
+      ]);
+    });
+
+    it("carries the session's user and the DUMP source on every row of a full batch", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send(batch(BULK_MAX));
+
+      expect(response.status).toBe(201);
+      expect(response.body.tasks).toHaveLength(BULK_MAX);
+      const data = lastBulkData();
+      expect(data).toHaveLength(BULK_MAX);
+      for (const row of data) {
+        expect(row.userId).toBe(USER_ID);
+        expect(row.source).toBe("DUMP");
+      }
+    });
+
+    it("accepts the largest legal batch — the cap fits the body-size limit", async () => {
+      const { app, cookie } = await signedInApp();
+
+      // Every row at the schema's own maxima: 50 × a 500-char title and a
+      // 200-char project, the biggest body the cap permits. It must not meet
+      // `express.json()`'s 100kb limit as a 413 — a batch the schema calls
+      // valid has to be postable.
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: Array.from({ length: BULK_MAX }, (_, index) => ({
+            title: `${index}`.padEnd(500, "x"),
+            project: "p".repeat(200),
+            estimateMin: 2_147_483_647,
+            priority: 3,
+            dueAt: DUE_ISO,
+          })),
+        });
+
+      expect(response.status).toBe(201);
+      expect(response.body.tasks).toHaveLength(BULK_MAX);
+      expect(lastBulkData()).toHaveLength(BULK_MAX);
+    });
+
+    it("refuses the whole batch for one bad row, naming it by index", async () => {
+      const { app, cookie } = await signedInApp();
+      const body = batch(4);
+      body.tasks[2] = { title: "   " };
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send(body);
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      // The index is the point: the client has to know which row to fix.
+      expect(Object.keys(response.body.fields)).toEqual(["tasks[2].title"]);
+      // One bad row costs the batch, and costs no write at all — there is no
+      // partial save to undo.
+      expectNoTaskQuery();
+    });
+
+    it("refuses a batch one row over the cap without writing", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send(batch(BULK_MAX + 1));
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      expect(response.body.fields).toHaveProperty("tasks");
+      expectNoTaskQuery();
+    });
+
+    it("refuses an empty batch without writing", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [] });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      expect(response.body.fields).toHaveProperty("tasks");
+      expectNoTaskQuery();
+    });
+
+    it("refuses a body with no tasks key without writing", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({});
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toBe("Validation failed");
+      expectNoTaskQuery();
+    });
+
+    it("refuses a row that names a user id, and still scopes the batch to the session", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const forged = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({
+          tasks: [
+            { title: "Call the supplier" },
+            { title: "Mine now", userId: OTHER_USER_ID },
+          ],
+        });
+
+      // A client has no way to name the user it writes for: `userId` is not a
+      // field of the item schema, so a strict parse refuses the batch.
+      expect(forged.status).toBe(400);
+      expect(Object.keys(forged.body.fields)).toEqual(["tasks[1].userId"]);
+      expectNoTaskQuery();
+
+      // And the rows a valid batch does write carry the session's user id —
+      // the only place one ever comes from.
+      const stored = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [{ title: "Call the supplier" }] });
+
+      expect(stored.status).toBe(201);
+      expect(lastBulkData()).toEqual([
+        expect.objectContaining({ userId: USER_ID }),
+      ]);
+    });
+
+    it("refuses a row that names its own source", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [{ title: "Call the supplier", source: "MANUAL" }] });
+
+      expect(response.status).toBe(400);
+      expect(Object.keys(response.body.fields)).toEqual(["tasks[0].source"]);
+      expectNoTaskQuery();
+    });
+
+    it("answers 500 and no tasks when the insert statement rejects", async () => {
+      const { app, cookie } = await signedInApp();
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      db.createManyAndReturn.mockRejectedValue(new Error("insert failed"));
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send(batch(3));
+
+      // The batch is one statement, so a rejection is the whole batch failing:
+      // nothing stored, nothing reported as stored.
+      expect(response.status).toBe(500);
+      expect(response.body).toEqual({ error: "Internal Server Error" });
+      expect(response.body.tasks).toBeUndefined();
+      expect(db.createManyAndReturn).toHaveBeenCalledTimes(1);
+      expect(errorSpy).toHaveBeenCalled();
+    });
+
+    it("is matched as a literal path, not as a task id", async () => {
+      const { app, cookie } = await signedInApp();
+
+      const response = await request(app)
+        .post(BULK_PATH)
+        .set("Cookie", cookie)
+        .send({ tasks: [{ title: "Call the supplier" }] });
+
+      // Mount order is what buys this: "bulk" never reaches `:id`, so the
+      // route answers 201 rather than a 400 about a malformed id.
+      expect(response.status).toBe(201);
+      expect(response.body.tasks).toHaveLength(1);
     });
   });
 
@@ -862,6 +1166,12 @@ describe("the tasks router", () => {
         .send({ title: "Prep the mise en place" });
       expect(created.status).toBe(401);
       expect(created.body).toEqual({ error: "Unauthorized" });
+
+      const bulk = await request(app)
+        .post("/api/tasks/bulk")
+        .send({ tasks: [{ title: "Prep the mise en place" }] });
+      expect(bulk.status).toBe(401);
+      expect(bulk.body).toEqual({ error: "Unauthorized" });
 
       const patched = await request(app)
         .patch(`/api/tasks/${TASK_ID}`)

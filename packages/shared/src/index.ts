@@ -25,6 +25,8 @@ export type {
   UpdateSettingsInput,
 } from "./settings.js";
 export type {
+  BulkCreateTasksInput,
+  BulkCreateTasksResponse,
   CreateTaskInput,
   Task,
   TaskPriority,

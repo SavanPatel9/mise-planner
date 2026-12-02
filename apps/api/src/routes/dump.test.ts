@@ -23,6 +23,7 @@ const db = vi.hoisted(() => ({
   transaction: vi.fn(),
   taskCreate: vi.fn(),
   taskCreateMany: vi.fn(),
+  taskCreateManyAndReturn: vi.fn(),
 }));
 
 vi.mock("@mise/db", () => ({
@@ -35,6 +36,7 @@ vi.mock("@mise/db", () => ({
     task: {
       create: db.taskCreate,
       createMany: db.taskCreateMany,
+      createManyAndReturn: db.taskCreateManyAndReturn,
     },
     $transaction: db.transaction,
   },
@@ -294,6 +296,7 @@ describe("the dump router", () => {
       db.transaction,
       db.taskCreate,
       db.taskCreateMany,
+      db.taskCreateManyAndReturn,
       parser.parseBrainDump,
     ]) {
       spy.mockReset();
@@ -368,6 +371,9 @@ describe("the dump router", () => {
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(db.taskCreate).not.toHaveBeenCalled();
       expect(db.taskCreateMany).not.toHaveBeenCalled();
+      // The bulk save route's statement (`POST /api/tasks/bulk`): parsing is a
+      // preview, so the user's own keep/drop decision is what writes rows.
+      expect(db.taskCreateManyAndReturn).not.toHaveBeenCalled();
     });
   });
 
@@ -632,6 +638,7 @@ describe("the dump router", () => {
       expect(db.updateMany).not.toHaveBeenCalled();
       expect(db.taskCreate).not.toHaveBeenCalled();
       expect(db.taskCreateMany).not.toHaveBeenCalled();
+      expect(db.taskCreateManyAndReturn).not.toHaveBeenCalled();
     });
 
     it("still counts the failed call against the user's budget", async () => {

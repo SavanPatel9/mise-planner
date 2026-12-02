@@ -758,7 +758,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - Input length cap and a simple per-user request guard return `400`/`429` instead of calling Claude.
     - `timezone` is validated as a real IANA zone (e.g. an `Intl` check) before it reaches `parseBrainDump`: a client-supplied zone must never land in the system prompt unvalidated (M5-T1 review finding).
 
-- [ ] **M5-T3 — Bulk task save route**
+- [x] **M5-T3 — Bulk task save route** — done 2026-12-02 (on branch `m5-t3`, awaiting human review + merge; live-tested over HTTP against an ephemeral Postgres)
   - depends-on: M5-T2, M3-T2
   - files: `apps/api/src/services/tasks.ts`, `apps/api/src/routes/tasks.ts`
   - accept:

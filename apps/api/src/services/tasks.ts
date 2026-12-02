@@ -28,6 +28,14 @@ import { AppError } from "../errors.js";
 const MANUAL = "MANUAL" satisfies TaskSource;
 
 /**
+ * The source a bulk create records — the rows a brain-dump preview saved. Spelled
+ * out for the same reason as `MANUAL` above rather than left to the column
+ * default: which writer a batch came from is the fact, not which default the
+ * schema happened to carry when it was written.
+ */
+const DUMP = "DUMP" satisfies TaskSource;
+
+/**
  * The columns every statement selects: exactly the fields of the shared `Task`
  * DTO, no more. `satisfies Record<keyof Task, true>` is the guard — a field
  * added to the DTO fails to compile here until it is selected, and a key that
@@ -106,6 +114,16 @@ interface CreateArgs {
 }
 
 /**
+ * The rows one bulk create writes. The per-row shape is derived from
+ * `CreateArgs` with `source` swapped, so the two create paths cannot drift apart
+ * on the fields they write — only on which source they record.
+ */
+interface CreateManyTasksArgs {
+  data: (Omit<CreateArgs["data"], "source"> & { source: typeof DUMP })[];
+  select: TaskSelect;
+}
+
+/**
  * An update's `data`, built by `toUpdateData`: a key is present only when the
  * request named the field, and `null` on one of the three nullable columns is
  * the request asking to clear it.
@@ -154,6 +172,7 @@ export interface TaskClient {
   task: TaskTransactionClient["task"] & {
     findMany: (args: FindManyArgs) => Promise<TaskRow[]>;
     create: (args: CreateArgs) => Promise<TaskRow>;
+    createManyAndReturn: (args: CreateManyTasksArgs) => Promise<TaskRow[]>;
     deleteMany: (args: DeleteManyArgs) => Promise<{ count: number }>;
   };
   $transaction: <T>(
@@ -277,6 +296,43 @@ export async function createTask(
   });
 
   return toTaskDto(row);
+}
+
+/**
+ * Creates a batch of tasks for this user — the rows kept from a brain-dump
+ * preview — and returns them in request order. `status` is left to the column
+ * default as in `createTask`; `source` is `DUMP` on every row, which is why this
+ * is not a loop over `createTask` (that one pins `MANUAL`).
+ *
+ * One `createManyAndReturn`, not an interactive transaction: it compiles to a
+ * single multi-row `INSERT ... RETURNING` (Prisma wraps it in its own
+ * `BEGIN`/`COMMIT`), so a row Postgres rejects takes the whole batch with it and
+ * nothing is partially written — atomic by construction, with no connection held
+ * open across application round trips. `RETURNING` follows the `VALUES` list, so
+ * the rows come back in the order of `inputs`.
+ */
+export async function bulkCreateTasks(
+  userId: string,
+  inputs: CreateTaskInput[],
+  client: TaskClient = prisma,
+): Promise<Task[]> {
+  const rows = await client.task.createManyAndReturn({
+    // Field by field, exactly as `createTask` builds its one row: an omitted
+    // optional stays `undefined`, which Prisma reads as "not provided", so the
+    // stored row takes the default (`priority` 2, the rest null).
+    data: inputs.map((input) => ({
+      userId,
+      title: input.title,
+      project: input.project,
+      estimateMin: input.estimateMin,
+      priority: input.priority,
+      dueAt: input.dueAt === undefined ? undefined : toDueAt(input.dueAt),
+      source: DUMP,
+    })),
+    select: TASK_SELECT,
+  });
+
+  return rows.map(toTaskDto);
 }
 
 /**

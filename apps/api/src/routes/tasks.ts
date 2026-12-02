@@ -7,17 +7,20 @@
 // Mounted below the `requireAuth` line in `app.ts`, so `userIdOf` always has a
 // session user to report. A client has no way to name the user it acts as: no
 // handler here reads a user id out of the request.
+import type { BulkCreateTasksResponse } from "@mise/shared";
 import { Router } from "express";
 
 import { userIdOf } from "../auth/requireAuth.js";
 import { validate } from "../middleware/validate.js";
 import {
+  bulkCreateTasks,
   createTask,
   deleteTask,
   listTasks,
   updateTask,
 } from "../services/tasks.js";
 import {
+  bulkCreateTasksSchema,
   createTaskSchema,
   listTasksQuerySchema,
   taskIdParamsSchema,
@@ -29,6 +32,7 @@ import {
 // cannot read each other's result.
 const validateListQuery = validate(listTasksQuerySchema, "query");
 const validateCreate = validate(createTaskSchema);
+const validateBulkCreate = validate(bulkCreateTasksSchema);
 const validateUpdate = validate(updateTaskSchema);
 const validateTaskId = validate(taskIdParamsSchema, "params");
 
@@ -44,6 +48,20 @@ tasksRouter.post("/", validateCreate, async (req, res) => {
   const task = await createTask(userIdOf(req), validateCreate.data(req));
 
   res.status(201).json(task);
+});
+
+// Above the `/:id` routes on purpose: Express matches in mount order, so a
+// literal path declared after a parameterised one on the same method would be
+// read as an id. Nothing takes `POST /:id` today — the order is what keeps that
+// from mattering if something ever does.
+tasksRouter.post("/bulk", validateBulkCreate, async (req, res) => {
+  const tasks = await bulkCreateTasks(
+    userIdOf(req),
+    validateBulkCreate.data(req).tasks,
+  );
+
+  const body: BulkCreateTasksResponse = { tasks };
+  res.status(201).json(body);
 });
 
 // `:id` is validated ahead of the body so a malformed id is refused before

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  bulkCreateTasksSchema,
   createTaskSchema,
   listTasksQuerySchema,
   updateTaskSchema,
@@ -233,6 +234,192 @@ describe("createTaskSchema", () => {
       expect(result.success).toBe(false);
     },
   );
+});
+
+describe("bulkCreateTasksSchema", () => {
+  /** `count` distinguishable rows, which is all most of these tests need. */
+  function batch(count: number): { title: string }[] {
+    return Array.from({ length: count }, (_, index) => ({
+      title: `Task ${index + 1}`,
+    }));
+  }
+
+  it("parses a batch of valid rows and keeps them in order", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: [
+        { title: "Call the supplier" },
+        {
+          title: "Write the tasting notes",
+          project: "mise",
+          estimateMin: 45,
+          priority: 1,
+          dueAt: "2026-11-10T12:00:00Z",
+        },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.data).toEqual({
+      tasks: [
+        { title: "Call the supplier" },
+        {
+          title: "Write the tasting notes",
+          project: "mise",
+          estimateMin: 45,
+          priority: 1,
+          dueAt: "2026-11-10T12:00:00Z",
+        },
+      ],
+    });
+  });
+
+  it("accepts a batch at exactly the cap", () => {
+    const result = bulkCreateTasksSchema.safeParse({ tasks: batch(50) });
+
+    expect(result.success).toBe(true);
+    expect(result.data?.tasks).toHaveLength(50);
+  });
+
+  it("rejects one row over the cap", () => {
+    const result = bulkCreateTasksSchema.safeParse({ tasks: batch(51) });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      // The whole array is what failed, not any one row.
+      expect(result.error.issues[0]?.path).toEqual(["tasks"]);
+    }
+  });
+
+  it("rejects an empty array — a save with nothing to save is a client bug", () => {
+    const result = bulkCreateTasksSchema.safeParse({ tasks: [] });
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects a missing tasks key", () => {
+    const result = bulkCreateTasksSchema.safeParse({});
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects a bare array — the body is an object root", () => {
+    const result = bulkCreateTasksSchema.safeParse([{ title: "Write tests" }]);
+
+    expect(result.success).toBe(false);
+  });
+
+  it("rejects an unknown field at the body root", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: [{ title: "Write tests" }],
+      dumpId: "oops",
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(
+        result.error.issues.some((issue) => issue.code === "unrecognized_keys"),
+      ).toBe(true);
+    }
+  });
+
+  it("paths a bad row by its index, so the client learns which row to fix", () => {
+    const tasks = batch(4);
+    tasks[2] = { title: "" };
+
+    const result = bulkCreateTasksSchema.safeParse({ tasks });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      // `["tasks", 2, "title"]` is what the validate middleware dots into
+      // `tasks[2].title`.
+      expect(result.error.issues).toHaveLength(1);
+      expect(result.error.issues[0]?.path).toEqual(["tasks", 2, "title"]);
+    }
+  });
+
+  it("reports every bad row, not just the first", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: [{ title: "Fine" }, { title: "   " }, { title: "a".repeat(501) }],
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.issues.map((issue) => issue.path)).toEqual([
+        ["tasks", 1, "title"],
+        ["tasks", 2, "title"],
+      ]);
+    }
+  });
+
+  it("rejects an unknown field inside a row, pathed by index", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: [{ title: "Write tests" }, { title: "Oops", notAField: true }],
+    });
+
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(
+        result.error.issues.some(
+          (issue) =>
+            issue.code === "unrecognized_keys" &&
+            issue.path.join(".") === "tasks.1",
+        ),
+      ).toBe(true);
+    }
+  });
+
+  // The two fields the server owns: a row cannot name either, which is what
+  // makes `DUMP` and the session's user unforgeable from the body.
+  it.each(["source", "userId", "status", "id"])(
+    "rejects a row that names %s — the server owns it",
+    (field) => {
+      const result = bulkCreateTasksSchema.safeParse({
+        tasks: [{ title: "Write tests", [field]: "DUMP" }],
+      });
+
+      expect(result.success).toBe(false);
+    },
+  );
+
+  it("trims each row's title exactly as createTaskSchema does", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: [{ title: "  Call the supplier  " }, { title: "\tWrite notes\n" }],
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.data?.tasks.map((task) => task.title)).toEqual([
+      "Call the supplier",
+      "Write notes",
+    ]);
+  });
+
+  it("applies the per-field rules of createTaskSchema to every row", () => {
+    // One field from each rule the item schema owns, so a row that would be
+    // refused by `POST /api/tasks` is refused here too.
+    const rows = [
+      { title: "Write tests", priority: 9 },
+      { title: "Write tests", estimateMin: 0 },
+      { title: "Write tests", dueAt: "2026-11-10T12:00:00" },
+      { title: "Write tests", project: "   " },
+    ];
+
+    for (const row of rows) {
+      expect(bulkCreateTasksSchema.safeParse({ tasks: [row] }).success).toBe(
+        false,
+      );
+      // And the same row on its own is refused by the item schema, which is
+      // the schema the bulk body reuses.
+      expect(createTaskSchema.safeParse(row).success).toBe(false);
+    }
+  });
+
+  it("rejects a non-object row", () => {
+    const result = bulkCreateTasksSchema.safeParse({
+      tasks: ["Call the supplier"],
+    });
+
+    expect(result.success).toBe(false);
+  });
 });
 
 describe("updateTaskSchema", () => {

@@ -53,6 +53,22 @@ export interface CreateTaskInput {
 }
 
 /**
+ * Payload for `POST /api/tasks/bulk`: the rows the user kept from a brain-dump
+ * preview, as `CreateTaskInput` each. `source` is not a field here either — the
+ * bulk route records `DUMP` server-side, which is the one thing that separates
+ * it from a loop of single creates. An object root rather than a bare array, for
+ * the same reason as `ParseDumpResponse`.
+ */
+export interface BulkCreateTasksInput {
+  tasks: CreateTaskInput[];
+}
+
+/** Body of a successful `POST /api/tasks/bulk`: the stored tasks, in request order. */
+export interface BulkCreateTasksResponse {
+  tasks: Task[];
+}
+
+/**
  * Payload for `PATCH /api/tasks/:id`. Every field optional — a partial
  * update, not a replacement. The three nullable columns (`project`,
  * `estimateMin`, `dueAt`) take `null` to clear the field; omitting a key

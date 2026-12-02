@@ -3,6 +3,7 @@
 // below is the compile-time half of that contract — it fails the build if a
 // schema's inferred output stops matching the shared payload shape.
 import type {
+  BulkCreateTasksInput,
   CreateTaskInput,
   TaskStatus,
   UpdateTaskInput,
@@ -52,6 +53,28 @@ export const createTaskSchema = z.strictObject({
   dueAt: dueAtSchema.optional(),
 });
 
+/**
+ * Rows accepted in one bulk create. Deliberately the same number as `MAX_TASKS`
+ * in `apps/api/src/services/claudeParser.ts` (line 35), the parser's own cap on
+ * tasks from one dump: a preview can only ever offer that many rows to save.
+ * Duplicated rather than imported — a request cap is a boundary rule, and
+ * reaching into the parser for it would couple this schema to a service it does
+ * not otherwise know. If one moves, move both.
+ */
+const BULK_TASKS_MAX = 50;
+
+/**
+ * The bulk body reuses `createTaskSchema` as its item schema, so every field
+ * rule is stated once: a row that would be rejected by `POST /api/tasks` is
+ * rejected here, unknown keys included. One bad row fails the parse, which the
+ * route never gets to — nothing is written for a batch that has a single invalid
+ * item. Zod paths the issues as `tasks[2].title`, which the validate middleware
+ * dots into `fields` unchanged, so the client learns which row to fix.
+ */
+export const bulkCreateTasksSchema = z.strictObject({
+  tasks: z.array(createTaskSchema).min(1).max(BULK_TASKS_MAX),
+});
+
 /** The one message an update with nothing in it answers with. */
 const UPDATE_EMPTY_MESSAGE = "Provide at least one field to update";
 
@@ -92,6 +115,7 @@ export const taskIdParamsSchema = z.strictObject({
 });
 
 export type CreateTaskRequest = z.infer<typeof createTaskSchema>;
+export type BulkCreateTasksRequest = z.infer<typeof bulkCreateTasksSchema>;
 export type UpdateTaskRequest = z.infer<typeof updateTaskSchema>;
 export type ListTasksQuery = z.infer<typeof listTasksQuerySchema>;
 export type TaskIdParams = z.infer<typeof taskIdParamsSchema>;
@@ -125,6 +149,26 @@ export type _CreateTaskDriftGuard = [
   AssertAssignable<CreateTaskInput, CreateTaskRequest>,
   AssertAssignable<keyof CreateTaskRequest, keyof CreateTaskInput>,
   AssertAssignable<keyof CreateTaskInput, keyof CreateTaskRequest>,
+];
+/*
+ * The nested pair is the point here, exactly as in `sessions.schema.ts`: the
+ * `keyof` comparison above reaches the body's own key only (`tasks`), so the
+ * per-row shape — every field a bulk create actually carries — is pinned by
+ * comparing the array element types the same four ways.
+ */
+export type _BulkCreateTasksDriftGuard = [
+  AssertAssignable<BulkCreateTasksRequest, BulkCreateTasksInput>,
+  AssertAssignable<BulkCreateTasksInput, BulkCreateTasksRequest>,
+  AssertAssignable<keyof BulkCreateTasksRequest, keyof BulkCreateTasksInput>,
+  AssertAssignable<keyof BulkCreateTasksInput, keyof BulkCreateTasksRequest>,
+  AssertAssignable<
+    keyof BulkCreateTasksRequest["tasks"][number],
+    keyof BulkCreateTasksInput["tasks"][number]
+  >,
+  AssertAssignable<
+    keyof BulkCreateTasksInput["tasks"][number],
+    keyof BulkCreateTasksRequest["tasks"][number]
+  >,
 ];
 export type _UpdateTaskDriftGuard = [
   AssertAssignable<UpdateTaskRequest, UpdateTaskInput>,
