@@ -17,7 +17,18 @@ const ME = "/api/me";
 const LOGOUT = "/api/auth/logout";
 const SETTINGS = "/api/settings";
 const TASKS = "/api/tasks";
+const TASKS_BULK = "/api/tasks/bulk";
 const ACTIVE_SESSION = "/api/sessions/active";
+const DUMP_PARSE = "/api/dump/parse";
+
+/** One parsed row, for the capture-screen draft tests; the shape is pinned in `Dump.test.tsx`. */
+const PARSED_TASK = {
+  title: "Sharpen knives",
+  project: null,
+  estimateMin: null,
+  priority: 2,
+  dueAt: null,
+};
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -44,6 +55,17 @@ function json(status: number, body: unknown): () => Promise<Response> {
         headers: { "Content-Type": "application/json" },
       }),
     );
+}
+
+/**
+ * One response, for resolving a request a test is holding in flight; `json`
+ * above builds a reusable handler instead.
+ */
+function jsonResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
 }
 
 const ok = (body: unknown) => json(200, body);
@@ -457,12 +479,23 @@ describe("App shell navigation", () => {
 
   const settingsToggle = () => screen.getByRole("button", { name: "Settings" });
   const todayNav = () => screen.getByRole("button", { name: "Today" });
+  const captureNav = () => screen.getByRole("button", { name: "Capture" });
   /**
    * Matched on the start of the name: with a session open the nav item is
    * called "Focus, session active", and both spellings are this one control.
    */
   const focusNav = () => screen.getByRole("button", { name: /^focus/i });
   const main = () => screen.getByRole("main");
+
+  const dumpBox = () => screen.getByRole("textbox", { name: "Brain dump" });
+  const parseButton = () => screen.getByRole("button", { name: "Parse" });
+  /** Matches both spellings of the one control: "Save 1 task" and "Saving…". */
+  const saveButton = () => screen.getByRole("button", { name: /^sav/i });
+  /** Row controls are named by 1-based position, as a screen reader hears them. */
+  const titleInput = (n: number) =>
+    screen.getByRole("textbox", { name: `Title, task ${String(n)}` });
+  const projectInput = (n: number) =>
+    screen.getByRole("textbox", { name: `Project, task ${String(n)}` });
 
   /**
    * Signs in and waits for the shell, which is where the toggle lives — and
@@ -478,6 +511,17 @@ describe("App shell navigation", () => {
     expect(
       await screen.findByRole("heading", { name: /to do/i }),
     ).toBeInTheDocument();
+  }
+
+  /**
+   * The shell, on the capture screen, with a dump typed and its parse just
+   * fired — the starting point for everything that then crosses a view change.
+   */
+  async function startParse(): Promise<void> {
+    await renderShell();
+    fireEvent.click(captureNav());
+    fireEvent.change(dumpBox(), { target: { value: "sharpen the knives" } });
+    fireEvent.click(parseButton());
   }
 
   it("reaches settings from the header and comes back", async () => {
@@ -525,6 +569,265 @@ describe("App shell navigation", () => {
       await screen.findByRole("heading", { name: "Focus", level: 2 }),
     ).toBeInTheDocument();
     expect(focusNav()).toHaveAttribute("aria-current", "page");
+  });
+
+  it("reaches the capture screen from the header", async () => {
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    fireEvent.click(captureNav());
+
+    expect(main()).toHaveAccessibleName("Capture");
+    expect(
+      await screen.findByRole("heading", { name: "Capture", level: 2 }),
+    ).toBeInTheDocument();
+    expect(captureNav()).toHaveAttribute("aria-current", "page");
+  });
+
+  it("keeps the capture draft while you glance at the task list", async () => {
+    route({ [ME]: ok(USER), [DUMP_PARSE]: ok({ tasks: [PARSED_TASK] }) });
+    await renderShell();
+
+    fireEvent.click(captureNav());
+    const dump = screen.getByRole("textbox", { name: "Brain dump" });
+    fireEvent.change(dump, { target: { value: "sharpen the knives" } });
+    fireEvent.click(screen.getByRole("button", { name: "Parse" }));
+    expect(
+      await screen.findByRole("textbox", { name: "Title, task 1" }),
+    ).toHaveValue("Sharpen knives");
+
+    fireEvent.click(todayNav());
+    expect(
+      screen.queryByRole("textbox", { name: "Brain dump" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(captureNav());
+
+    // The screen unmounts on every view change, and a parse costs a Claude
+    // call: the draft has to outlive the trip, text and rows both.
+    expect(screen.getByRole("textbox", { name: "Brain dump" })).toHaveValue(
+      "sharpen the knives",
+    );
+    expect(screen.getByRole("textbox", { name: "Title, task 1" })).toHaveValue(
+      "Sharpen knives",
+    );
+  });
+
+  it("clears the draft and shows the task list once the batch is saved", async () => {
+    route({
+      [ME]: ok(USER),
+      [DUMP_PARSE]: ok({ tasks: [PARSED_TASK] }),
+      [TASKS_BULK]: json(201, { tasks: [] }),
+    });
+    await renderShell();
+
+    fireEvent.click(captureNav());
+    fireEvent.change(screen.getByRole("textbox", { name: "Brain dump" }), {
+      target: { value: "sharpen the knives" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Parse" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save 1 task" }));
+
+    // The tasks exist now, so the capture screen's work is done: the list is
+    // where they are, and it re-reads `/api/tasks` on arrival.
+    expect(
+      await screen.findByRole("heading", { name: "Today", level: 2 }),
+    ).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Today");
+    expect(callsTo(TASKS_BULK)).toHaveLength(1);
+
+    fireEvent.click(captureNav());
+
+    // A spent draft must not come back: re-saving it would double the batch.
+    expect(screen.getByRole("textbox", { name: "Brain dump" })).toHaveValue("");
+    expect(
+      screen.queryByRole("textbox", { name: "Title, task 1" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: /review/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the save in flight across a view change, and sends one batch", async () => {
+    const save = deferred();
+    route({
+      [ME]: ok(USER),
+      [DUMP_PARSE]: ok({ tasks: [PARSED_TASK] }),
+      [TASKS_BULK]: () => save.promise,
+    });
+    await startParse();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Save 1 task" }));
+    expect(callsTo(TASKS_BULK)).toHaveLength(1);
+
+    fireEvent.click(todayNav());
+    fireEvent.click(captureNav());
+
+    // The flag belongs to the shell, not to this screen's mount: a glance at
+    // the task list must not re-enable the button and double the batch.
+    expect(saveButton()).toHaveAccessibleName("Saving…");
+    expect(saveButton()).toBeDisabled();
+    fireEvent.click(saveButton());
+    expect(callsTo(TASKS_BULK)).toHaveLength(1);
+
+    await act(async () => {
+      save.resolve(jsonResponse(201, { tasks: [] }));
+      await save.promise;
+    });
+
+    expect(main()).toHaveAccessibleName("Today");
+    expect(callsTo(TASKS_BULK)).toHaveLength(1);
+  });
+
+  it("finds the draft spent when the save lands while you are elsewhere", async () => {
+    const save = deferred();
+    route({
+      [ME]: ok(USER),
+      [DUMP_PARSE]: ok({ tasks: [PARSED_TASK] }),
+      [TASKS_BULK]: () => save.promise,
+    });
+    await startParse();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Save 1 task" }));
+    fireEvent.click(todayNav());
+
+    await act(async () => {
+      save.resolve(jsonResponse(201, { tasks: [] }));
+      await save.promise;
+    });
+
+    fireEvent.click(captureNav());
+
+    // The batch is stored, so the draft that made it is gone even though the
+    // screen was unmounted when it landed — there is nothing left to re-save.
+    expect(dumpBox()).toHaveValue("");
+    expect(
+      screen.queryByRole("button", { name: /^sav/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: /review/i }),
+    ).not.toBeInTheDocument();
+    expect(callsTo(TASKS_BULK)).toHaveLength(1);
+  });
+
+  it("leaves settings on screen when the save lands there, but still spends the draft", async () => {
+    const save = deferred();
+    route({
+      [ME]: ok(USER),
+      [DUMP_PARSE]: ok({ tasks: [PARSED_TASK] }),
+      [TASKS_BULK]: () => save.promise,
+    });
+    await startParse();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Save 1 task" }));
+    fireEvent.click(settingsToggle());
+
+    await act(async () => {
+      save.resolve(jsonResponse(201, { tasks: [] }));
+      await save.promise;
+    });
+
+    // Settings is a screen the user navigated to on purpose: a save landing
+    // while they are on it must not yank them onto the task list and discard
+    // whatever they were doing there.
+    expect(main()).toHaveAccessibleName("Settings");
+    expect(
+      screen.getByRole("heading", { name: "Settings", level: 2 }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(captureNav());
+
+    // The batch is stored all the same, so the draft that made it is spent —
+    // staying put changes where the save is announced, not whether it happened.
+    expect(dumpBox()).toHaveValue("");
+    expect(
+      screen.queryByRole("heading", { name: /review/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the parse in flight across a view change, and spends one call", async () => {
+    const parse = deferred();
+    route({ [ME]: ok(USER), [DUMP_PARSE]: () => parse.promise });
+    await startParse();
+    expect(callsTo(DUMP_PARSE)).toHaveLength(1);
+
+    fireEvent.click(todayNav());
+    fireEvent.click(captureNav());
+
+    // A Claude call takes seconds: the trip to the list must not offer to buy
+    // a second one of them.
+    const parsing = screen.getByRole("button", { name: "Parsing…" });
+    expect(parsing).toBeDisabled();
+    fireEvent.click(parsing);
+    expect(callsTo(DUMP_PARSE)).toHaveLength(1);
+
+    await act(async () => {
+      parse.resolve(jsonResponse(200, { tasks: [PARSED_TASK] }));
+      await parse.promise;
+    });
+
+    expect(titleInput(1)).toHaveValue("Sharpen knives");
+    expect(parseButton()).toBeEnabled();
+    expect(callsTo(DUMP_PARSE)).toHaveLength(1);
+  });
+
+  it("has a failed parse's answer waiting when it lands while you are away", async () => {
+    const parse = deferred();
+    route({ [ME]: ok(USER), [DUMP_PARSE]: () => parse.promise });
+    await startParse();
+
+    fireEvent.click(todayNav());
+    await act(async () => {
+      parse.resolve(jsonResponse(429, { error: "Too many requests" }));
+      await parse.promise;
+    });
+
+    fireEvent.click(captureNav());
+
+    // Announced to a screen that was gone when the request answered: the
+    // message has to survive the wait, or the parse looks like it did nothing.
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /give it a few minutes/i,
+    );
+    expect(dumpBox()).toHaveValue("sharpen the knives");
+    expect(parseButton()).toBeEnabled();
+  });
+
+  it("has a refused save's row messages waiting too", async () => {
+    const save = deferred();
+    route({
+      [ME]: ok(USER),
+      [DUMP_PARSE]: ok({ tasks: [PARSED_TASK, PARSED_TASK] }),
+      [TASKS_BULK]: () => save.promise,
+    });
+    await startParse();
+
+    expect(
+      await screen.findByRole("button", { name: "Save 2 tasks" }),
+    ).toBeInTheDocument();
+    fireEvent.change(projectInput(1), { target: { value: "Kitchen" } });
+    fireEvent.click(saveButton());
+    fireEvent.click(todayNav());
+
+    await act(async () => {
+      save.resolve(
+        jsonResponse(400, {
+          error: "Validation failed",
+          fields: { "tasks[1].title": "Title is required" },
+        }),
+      );
+      await save.promise;
+    });
+
+    fireEvent.click(captureNav());
+
+    expect(screen.getByText("Title is required")).toBeInTheDocument();
+    expect(titleInput(2)).toHaveAttribute("aria-invalid", "true");
+    expect(titleInput(1)).toHaveAttribute("aria-invalid", "false");
+    // Nothing was written, so the batch is still the user's to correct — and
+    // correcting it needs the button released, unmount or no unmount.
+    expect(projectInput(1)).toHaveValue("Kitchen");
+    expect(saveButton()).toHaveAccessibleName("Save 2 tasks");
+    expect(saveButton()).toBeEnabled();
   });
 
   it("moves focus to the main landmark on every view change", async () => {

@@ -5,6 +5,7 @@ import { getActiveSession } from "./api/sessions";
 import { AuthProvider } from "./auth/AuthProvider";
 import { useAuth } from "./auth/authContext";
 import { stripAuthErrorParam } from "./auth/authError";
+import { Dump, type DumpState } from "./pages/Dump";
 import { Focus } from "./pages/Focus";
 import { Settings } from "./pages/Settings";
 import { SignIn } from "./pages/SignIn";
@@ -46,17 +47,37 @@ function AuthGate() {
   return <AppShell user={state.user} onSignOut={signOut} />;
 }
 
-/** Which screen the shell is showing. No router: there are three of them. */
-type View = "today" | "focus" | "settings";
+/** Which screen the shell is showing. No router: there are four of them. */
+type View = "capture" | "today" | "focus" | "settings";
 
 const VIEW_LABELS: Record<View, string> = {
+  capture: "Capture",
   today: "Today",
   focus: "Focus",
   settings: "Settings",
 };
 
-/** Nav order, which is also tab order. */
-const VIEWS: readonly View[] = ["today", "focus", "settings"];
+/**
+ * Nav order, which is also tab order: the day's order, so capture comes first
+ * even though the shell opens on the task list — the dump is the morning's
+ * first move, and the list is what you come back to all day.
+ */
+const VIEWS: readonly View[] = ["capture", "today", "focus", "settings"];
+
+/**
+ * A capture screen with nothing in it and nothing in flight: the shell's
+ * starting point, and what a save that landed leaves behind.
+ */
+const EMPTY_DUMP_STATE: DumpState = {
+  text: "",
+  rows: [],
+  parsing: false,
+  saving: false,
+  error: null,
+  nothingParsed: false,
+  parsed: false,
+  rowErrors: {},
+};
 
 const NAV_BUTTON_CLASSES =
   "rounded-md border px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
@@ -79,6 +100,14 @@ function AppShell({
   // so arriving there costs no second read. Kept in step by `Focus` itself —
   // nothing polls, so it changes on this mount and on the user's own actions.
   const [session, setSession] = useState<ActiveSessionDto | null>(null);
+  // The capture screen's whole working state lives here for the same reason as
+  // the session above: `Dump` unmounts on every view change, and a parse costs
+  // a Claude call and several seconds, so a glance at the task list must not
+  // throw it away. Nothing clears it but a save that landed. The in-flight
+  // flags are part of it so a request outlives that unmount too — otherwise a
+  // batch already being saved could be saved again on the way back, and a
+  // failure landing meanwhile would be announced to a screen that is gone.
+  const [dumpState, setDumpState] = useState<DumpState>(EMPTY_DUMP_STATE);
   const mainRef = useRef<HTMLElement>(null);
   const shownView = useRef<View | null>(null);
 
@@ -141,9 +170,21 @@ function AppShell({
     });
   };
 
+  const handleDumpSaved = () => {
+    // The draft is spent either way: a save that lands is the one thing besides
+    // the user's own editing that clears it, on or off the capture screen.
+    setDumpState(EMPTY_DUMP_STATE);
+    // Only navigates when the user is still on capture to see it land — a save
+    // resolving while they are on Settings or Focus must not yank them off an
+    // unrelated screen and discard whatever they were doing there. Read from
+    // the updater's own argument, not the `view` closed over at save time, so a
+    // trip taken while the request was in flight is never missed.
+    setView((current) => (current === "capture" ? "today" : current));
+  };
+
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Wraps rather than overflows: four controls plus the identity block
+      {/* Wraps rather than overflows: five controls plus the identity block
           do not fit a 375px viewport, so they drop onto a second line there
           instead of pushing past the edge. Padding is left matching `main`'s
           at every width. */}
@@ -160,7 +201,7 @@ function AppShell({
         {/* `shrink-0` still holds, so the buttons stack whole rather than
             being squeezed narrower than their labels. */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {/* One button per view rather than a toggle: there are three of them
+          {/* One button per view rather than a toggle: there are four of them
               now, and `aria-current` says which one you are on. */}
           <nav aria-label="Views" className="flex flex-wrap items-center gap-2">
             {VIEWS.map((item) => (
@@ -224,6 +265,13 @@ function AppShell({
         aria-label={VIEW_LABELS[view]}
         className="px-6 py-10"
       >
+        {view === "capture" ? (
+          <Dump
+            state={dumpState}
+            onStateChange={setDumpState}
+            onSaved={handleDumpSaved}
+          />
+        ) : null}
         {view === "today" ? <Tasks /> : null}
         {view === "focus" ? (
           <Focus session={session} onSessionChange={setSession} />

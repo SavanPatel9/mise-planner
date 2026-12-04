@@ -765,7 +765,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - `POST /api/tasks/bulk` creates all submitted tasks in one transaction with `source = DUMP` and the caller's `userId`.
     - A single invalid item rejects the whole batch with `400`; nothing is partially written.
 
-- [ ] **M5-T4 — Web brain-dump screen with editable preview**
+- [x] **M5-T4 — Web brain-dump screen with editable preview** — done 2026-12-04 (on branch `m5-t4`, awaiting human review + merge; live-smoked in the browser: real parse + bulk save)
   - depends-on: M5-T3
   - files: `apps/web/src/pages/Dump.tsx`, `apps/web/src/components/ParsedTaskTable.tsx`, `apps/web/src/api/dump.ts`
   - accept:

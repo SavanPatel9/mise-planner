@@ -1,6 +1,8 @@
 // The task endpoints, behind the one fetch boundary: callers go through these
 // functions rather than naming the paths themselves.
 import type {
+  BulkCreateTasksInput,
+  BulkCreateTasksResponse,
   CreateTaskInput,
   Task,
   TaskStatus,
@@ -36,6 +38,26 @@ export function createTask(input: CreateTaskInput): Promise<Task> {
     method: "POST",
     body: JSON.stringify(input),
   });
+}
+
+/**
+ * `POST /api/tasks/bulk` — `201` with the stored rows in request order, each
+ * recorded `source` `DUMP`. The envelope is unwrapped here, as in `parseDump`.
+ *
+ * All-or-nothing: one refused row is a `400` and nothing is written, so a
+ * failure leaves the client's own copy of the batch authoritative. The `fields`
+ * on that `400` are keyed by zod's item paths — `tasks[2].title` — which is how
+ * the caller learns which row to mark.
+ */
+export async function bulkCreateTasks(
+  input: BulkCreateTasksInput,
+): Promise<Task[]> {
+  const body = await apiFetch<BulkCreateTasksResponse>("/tasks/bulk", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+  return body.tasks;
 }
 
 /**
