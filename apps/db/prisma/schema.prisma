@@ -30,7 +30,7 @@ model User {
   tasks          Task[]
   sessions       Session[]
   integrations   Integration[]
-  // dailyPlans   DailyPlan[] // restored in M6-T1
+  dailyPlans     DailyPlan[]
 }
 
 // How `User.timezone` got its value. Browser detection may fill a `DETECTED`
@@ -57,7 +57,7 @@ model Task {
   updatedAt    DateTime         @updatedAt
   sessionTasks SessionTask[]
   segments     SessionSegment[]
-  // planBlocks   PlanBlock[] // restored in M6-T1
+  planBlocks   PlanBlock[]
 
   @@index([userId, status]) // task list: "my tasks by status"
 }
@@ -130,36 +130,34 @@ model SessionSegment {
 }
 
 // One plan per user per local day
-// restored in M6-T1
-// model DailyPlan {
-//   id        String      @id @default(cuid())
-//   userId    String
-//   user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
-//   date      DateTime    @db.Date
-//   createdAt DateTime    @default(now())
-//   updatedAt DateTime    @updatedAt
-//   blocks    PlanBlock[]
-//
-//   @@unique([userId, date])
-// }
+model DailyPlan {
+  id        String      @id @default(cuid())
+  userId    String
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date      DateTime    @db.Date
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+  blocks    PlanBlock[]
+
+  @@unique([userId, date])
+}
 
 // An ordered, time-boxed slot for a task within a day's plan
-// restored in M6-T1
-// model PlanBlock {
-//   id             String    @id @default(cuid())
-//   planId         String
-//   plan           DailyPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
-//   taskId         String
-//   task           Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
-//   scheduledStart DateTime
-//   scheduledEnd   DateTime
-//   sortOrder      Int
-//   createdAt      DateTime  @default(now())
-//   updatedAt      DateTime  @updatedAt
-//
-//   @@index([planId])
-//   @@index([taskId])
-// }
+model PlanBlock {
+  id             String    @id @default(cuid())
+  planId         String
+  plan           DailyPlan @relation(fields: [planId], references: [id], onDelete: Cascade)
+  taskId         String
+  task           Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  scheduledStart DateTime
+  scheduledEnd   DateTime
+  sortOrder      Int
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([planId])
+  @@index([taskId])
+}
 
 // One row per connected account; several per provider allowed
 model Integration {

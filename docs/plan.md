@@ -776,12 +776,15 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## M6 — Google Calendar read and plan-my-day
 
-- [ ] **M6-T1 — DailyPlan / PlanBlock migration**
+- [x] **M6-T1 — DailyPlan / PlanBlock migration** — done 2026-12-04 (on branch `m6-t1`, awaiting human review + merge)
   - depends-on: M1-T4
   - files: `apps/db/prisma/schema.prisma`, `apps/db/prisma/migrations/`
   - accept:
     - `DailyPlan` and `PlanBlock` are uncommented exactly as specified in `docs/spec.md` and a new migration creates both tables with the documented unique/index constraints.
     - `prisma migrate deploy` applies cleanly on top of the existing history; no earlier migration is edited.
+  - note: migration `20261204191546_add_daily_plan` — the two `CREATE TABLE`s,
+    the `DailyPlan_userId_date_key` unique index, both `PlanBlock` FK indexes,
+    and three cascading foreign keys; no existing table altered.
 
 - [ ] **M6-T2 — Google Calendar client and free-block computation [review: line-by-line]**
   - depends-on: M2-T6
