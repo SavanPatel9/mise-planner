@@ -130,7 +130,9 @@ lacks, so M3-T3 carries a small migration of its own.
     - `npm run dev` starts web and API together; the command table in `CLAUDE.md` lists the real commands with no remaining `(placeholder)` markers.
     - Every command listed in the table has been run and succeeds.
 
-- [ ] **M1-T9 — Type-aware ESLint rules (projectService)**
+- [x] **M1-T9 — Type-aware ESLint rules (projectService)** — folded into
+      M7-T3 (Savan's call, 2026-12-04); acceptance criteria carried over
+      verbatim there. Not independently tracked past this point.
   - depends-on: M1-T6
   - files: `eslint.config.mjs`, `tsconfig.json` (or a root-level config tsconfig)
   - accept:
@@ -831,12 +833,16 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
   - accept:
     - Shows planned vs actual per task with totals, completed/deferred counts, and the day's notes; a date picker loads prior days.
 
-- [ ] **M7-T3 — MVP end-to-end verification and docs pass**
+- [ ] **M7-T3 — MVP end-to-end verification, docs pass, and type-aware lint**
   - depends-on: M7-T2
-  - files: `CLAUDE.md`, `docs/spec.md`, `.env.example`
+  - files: `CLAUDE.md`, `docs/spec.md`, `.env.example`, `eslint.config.mjs`, `tsconfig.json` (or a root-level config tsconfig)
+  - scope folded in from M1-T9 (Savan's call, 2026-12-04): enable type-aware
+    ESLint via `projectService` as part of the close-out hardening pass.
   - accept:
     - The full loop (sign in → dump → plan → session → summary) is exercised against the deployed Vercel + Neon environment and the actual output is reported.
     - `docs/spec.md` MVP scope checkboxes are ticked; `.env.example` and the `CLAUDE.md` command table match what shipped.
+    - (from M1-T9) `tseslint.configs.recommendedTypeChecked` (or equivalent) is enabled via `languageOptions.parserOptions.projectService`, with a tsconfig story covering root-level config files (`eslint.config.mjs`, `vitest.config.ts`, etc.) that aren't part of an app's own `tsconfig.json`.
+    - (from M1-T9) `npm run lint` still exits `0`, or any findings it surfaces in existing code are fixed minimally and reported.
 
 ---
 
