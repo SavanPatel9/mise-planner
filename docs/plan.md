@@ -788,13 +788,30 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     the `DailyPlan_userId_date_key` unique index, both `PlanBlock` FK indexes,
     and three cascading foreign keys; no existing table altered.
 
-- [ ] **M6-T2 — Google Calendar client and free-block computation [review: line-by-line]**
+- [x] **M6-T2 — Google Calendar client and free-block computation [review: line-by-line]** — done 2026-12-07 (on branch `m6-t2`, awaiting human line-by-line review + merge; live-smoked against the real freeBusy API: busy event + free blocks correct for an 08:00–22:00 America/Chicago day, and the expired-grant path returned the exact re-auth 503 with a token-free stack)
   - depends-on: M2-T6
   - files: `apps/api/src/services/googleCalendar.ts`, `apps/api/src/services/googleCalendar.test.ts`
   - accept:
     - Access token is decrypted through the single crypto module, refreshed on `401`, and the refreshed token is re-encrypted and persisted; decrypted tokens are never logged or returned from the service.
     - Busy events for the caller's day are fetched read-only and inverted into free blocks within configurable working hours, merging overlaps and dropping sub-minimum gaps.
     - Tests use a mocked Google client and cover refresh, all-day events, and a fully booked day.
+  - note: raw-fetch client (no googleapis), injectable `{fetch, db}`; also adds
+    `zonedTimeToUtc` to `apps/api/src/timezone.ts` (additive, called for by the
+    approved plan). Security pass closed a fail-open: a freeBusy response
+    missing `calendars.primary` now errors (`missing calendar`) instead of
+    reading as a free day. Post-refresh 401 and a narrowed refresh grant both
+    map to the re-auth error before any retry. 97 tests, mutation-verified.
+  - handoffs: M6-T3/T4 — the re-auth `AppError(503, GOOGLE_REAUTH_MESSAGE)` is
+    indistinguishable on the wire from the transient upstream 503 (errorHandler
+    strips ≥500 messages): the route layer must add an error code before
+    surfacing it. The route must validate `date` before calling
+    `getFreeBlocksForDay` (its `zonedTimeToUtc` calls assume a representable
+    instant). Deferred smalls: response body/array size caps, per-zone `Intl`
+    formatter caching, concurrent-refresh race (last write wins, fine for one
+    user), share `splitScopes` from `integrations.ts` instead of the local
+    split, direct `zonedTimeToUtc` cases in `timezone.test.ts`, Google quota
+    `403 rateLimitExceeded` currently maps non-transient. Requires the Google
+    Calendar API enabled in the GCP project (was off; enabled 2026-12-07).
 
 - [ ] **M6-T3 — Day planning service**
   - depends-on: M6-T1, M6-T2

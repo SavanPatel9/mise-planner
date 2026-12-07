@@ -52,3 +52,84 @@ export function resolvableZoneOrDefault(zone: string): string {
 
   return DEFAULT_TIME_ZONE;
 }
+
+/**
+ * The wall clock `timeZone` shows at `instant`, expressed as the UTC timestamp
+ * of those same clock fields. The difference between the two is the zone's
+ * offset at that instant, which is the only thing ICU will tell us — there is
+ * no date library here, and `Intl` is the zone database.
+ */
+function wallClockMs(instant: Date, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    // h23 rather than `hour12: false`, which can format midnight as hour 24.
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(instant);
+
+  const field = (type: Intl.DateTimeFormatPartTypes): number => {
+    const part = parts.find((candidate) => candidate.type === type);
+
+    return part === undefined ? 0 : Number(part.value);
+  };
+
+  return Date.UTC(
+    field("year"),
+    field("month") - 1,
+    field("day"),
+    field("hour"),
+    field("minute"),
+    field("second"),
+  );
+}
+
+/**
+ * The UTC instant at which `timeZone`'s wall clock reads `hour`:`minute` on the
+ * calendar day `day` names — the inverse of formatting an instant into a zone,
+ * which is what a day plan needs: working hours are local ("08:00 here"), while
+ * everything stored and everything Google is asked about is an instant.
+ *
+ * `day` is read through its UTC fields, so it is the UTC midnight that stands
+ * for a calendar date — the same representation `DailyPlan.date` (`@db.Date`)
+ * and `services/rollover.ts` use. Its own time of day is ignored.
+ *
+ * Two passes, because the offset to subtract depends on the instant being
+ * resolved: the first pass reads the offset in force at the wall-clock fields
+ * taken as UTC, the second re-reads it at the candidate instant. That second
+ * read is what makes the day after a DST transition come out right, since the
+ * candidate now falls on the correct side of the change.
+ *
+ * The two degenerate cases are neither checked nor thrown on, because no caller
+ * asks about them — working hours are 08:00 and 22:00, and DST moves at 2–3am.
+ * A wall-clock time that does not exist (inside the spring-forward gap) lands
+ * one step *before* the gap: 02:30 on a US spring-forward day resolves to
+ * 01:30. A time that happens twice (the fall-back hour) resolves to its first,
+ * still-daylight occurrence.
+ *
+ * `timeZone` must be one ICU resolves — pass it through
+ * `resolvableZoneOrDefault` first, or ICU throws `RangeError`.
+ */
+export function zonedTimeToUtc(
+  day: Date,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): Date {
+  const wall = Date.UTC(
+    day.getUTCFullYear(),
+    day.getUTCMonth(),
+    day.getUTCDate(),
+    hour,
+    minute,
+  );
+
+  const firstPass = wall - (wallClockMs(new Date(wall), timeZone) - wall);
+  const offset = wallClockMs(new Date(firstPass), timeZone) - firstPass;
+
+  return new Date(wall - offset);
+}
