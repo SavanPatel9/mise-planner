@@ -813,9 +813,9 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     `403 rateLimitExceeded` currently maps non-transient. Requires the Google
     Calendar API enabled in the GCP project (was off; enabled 2026-12-07).
 
-- [ ] **M6-T3 — Day planning service**
+- [x] **M6-T3 — Day planning service** — done 2026-12-08 (on branch `m6-t3`, awaiting human review + merge; 44 planner tests, full api suite 884 green, typecheck/lint clean; ordering is deterministic down to an `id` tiebreak because bulk-created tasks share one `createdAt`; live DB smoke deferred to M6-T4 with the routes)
   - depends-on: M6-T1, M6-T2
-  - files: `apps/api/src/services/planner.ts`, `apps/api/src/services/planner.test.ts`
+  - files: `apps/api/src/services/planner.ts`, `apps/api/src/services/planner.test.ts`, plus `packages/shared/src/plan.ts` + barrel line (DTOs shared with the web timeline — addition beyond the declared list, approved at gate 1)
   - accept:
     - Fits unfinished tasks into free blocks ordered by due date, then priority, then `deferCount`, respecting `estimateMin` and leaving unplaceable tasks in an explicit overflow list.
     - Persists one `DailyPlan` per `userId`+date with ordered `PlanBlock` rows in a transaction; re-planning replaces blocks rather than duplicating them.
@@ -827,6 +827,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
   - accept:
     - `GET /api/plan/today` returns the stored plan (or null), `POST /api/plan/today` generates/regenerates it, `PATCH /api/plan/blocks/:id` adjusts a block's times or order.
     - All reads and writes are scoped by `userId`; another user's plan or block returns `404`.
+    - Concurrent `POST /api/plan/today` requests for the same day are serialized (or made idempotent) — `planDay` documents a READ COMMITTED race that can duplicate blocks / surface P2002; the service deferred serialization to this route layer.
 
 - [ ] **M6-T5 — Web day-plan timeline** (parallel-ok with M7-T1)
   - depends-on: M6-T4
