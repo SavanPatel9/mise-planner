@@ -133,3 +133,30 @@ export function zonedTimeToUtc(
 
   return new Date(wall - offset);
 }
+
+/**
+ * The local calendar day of `now` in `timeZone`, as the UTC midnight that
+ * stands for it — the same representation `DailyPlan.date` (`@db.Date`)
+ * expects, since Prisma reads and writes that column as the UTC midnight of
+ * the date rather than an instant.
+ *
+ * Reuses `wallClockMs`, the same formatter `zonedTimeToUtc` is built from,
+ * for the Y/M/D fields: its wall-clock reading already carries the calendar
+ * day `timeZone` shows at `now`, which is all a day boundary needs — the
+ * hour/minute/second it also returns are dropped.
+ *
+ * Unlike `zonedTimeToUtc`, `timeZone` does not have to already be resolvable:
+ * it is run through `resolvableZoneOrDefault` here, so an unusable zone
+ * degrades to `DEFAULT_TIME_ZONE` (logged once, by that function's own latch)
+ * rather than letting `wallClockMs` throw `RangeError`. This is the same
+ * fallback the private `localDay` in `services/rollover.ts` (~line 35)
+ * applies through its own copy — see that file's comment for why the copy
+ * exists instead of a shared import.
+ */
+export function localDay(now: Date, timeZone: string): Date {
+  const wall = new Date(wallClockMs(now, resolvableZoneOrDefault(timeZone)));
+
+  return new Date(
+    Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate()),
+  );
+}

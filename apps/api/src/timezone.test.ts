@@ -84,3 +84,53 @@ describe("resolvableZoneOrDefault", () => {
     expect(line).toBe("[api] unusable User.timezone, falling back to UTC");
   });
 });
+
+describe("localDay", () => {
+  it("returns the UTC midnight of the instant's own day, for UTC itself", async () => {
+    const { localDay } = await freshTimezoneModule();
+
+    expect(localDay(new Date("2026-06-15T12:00:00.000Z"), "UTC")).toEqual(
+      new Date("2026-06-15T00:00:00.000Z"),
+    );
+  });
+
+  it("reads tomorrow's local day for a zone ahead of UTC", async () => {
+    const { localDay } = await freshTimezoneModule();
+
+    // Pacific/Auckland is UTC+13 (NZDT) in December, so 23:00 UTC on the 8th
+    // already reads noon on the 9th there.
+    expect(
+      localDay(new Date("2026-12-08T23:00:00.000Z"), "Pacific/Auckland"),
+    ).toEqual(new Date("2026-12-09T00:00:00.000Z"));
+  });
+
+  it("reads yesterday's local day for a zone behind UTC", async () => {
+    const { localDay } = await freshTimezoneModule();
+
+    // America/Los_Angeles is UTC-8 (PST) in December, so 03:00 UTC on the 9th
+    // still reads 19:00 on the 8th there.
+    expect(
+      localDay(new Date("2026-12-09T03:00:00.000Z"), "America/Los_Angeles"),
+    ).toEqual(new Date("2026-12-08T00:00:00.000Z"));
+  });
+
+  it("reads the correct calendar day at a DST-transition instant", async () => {
+    const { localDay } = await freshTimezoneModule();
+
+    // America/Chicago springs forward 2026-03-08 02:00 -> 03:00 local; 07:30
+    // UTC that day is still 01:30 local (CST, pre-transition), on the same
+    // calendar day the UTC instant falls on.
+    expect(
+      localDay(new Date("2026-03-08T07:30:00.000Z"), "America/Chicago"),
+    ).toEqual(new Date("2026-03-08T00:00:00.000Z"));
+  });
+
+  it("falls back to UTC for an unusable zone rather than throwing", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { localDay } = await freshTimezoneModule();
+
+    expect(
+      localDay(new Date("2026-12-08T23:30:00.000Z"), "Nonexistent/Zone"),
+    ).toEqual(new Date("2026-12-08T00:00:00.000Z"));
+  });
+});

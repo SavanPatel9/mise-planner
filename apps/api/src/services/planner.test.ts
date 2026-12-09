@@ -32,13 +32,17 @@ vi.mock("@mise/db", () => ({
   },
 }));
 
+import { AppError } from "../errors.js";
 import type { TimeInterval } from "./googleCalendar.js";
 import {
   DEFAULT_ESTIMATE_MIN,
   fitTasksIntoBlocks,
   getPlan,
   planDay,
+  updatePlanBlock,
   type FreeBusyLookup,
+  type PlanBlockClient,
+  type PlanBlockTransactionClient,
   type PlannableTask,
   type PlannerClient,
   type PlannerTransactionClient,
@@ -903,7 +907,10 @@ describe("planDay", () => {
   const UPSERT = {
     where: { userId_date: { userId: USER_ID, date: DAY } },
     create: { userId: USER_ID, date: DAY },
-    update: {},
+    // The row-lock serialization mechanism (see `UpsertPlanArgs`): writes the
+    // same `date` the row already holds, to take its write lock rather than
+    // to change it.
+    update: { date: DAY },
     select: { id: true, date: true },
   };
 
@@ -1761,5 +1768,483 @@ describe("getPlan", () => {
     expect(written.busy).toEqual([{ start: iso("10:00"), end: iso("11:00") }]);
     expect(read?.busy).toEqual([]);
     expect(db.reject).not.toHaveBeenCalled();
+  });
+});
+
+describe("updatePlanBlock", () => {
+  type UpdateManyArgs = Parameters<
+    PlanBlockTransactionClient["planBlock"]["updateMany"]
+  >[0];
+  type FindBlockArgs = Parameters<
+    PlanBlockTransactionClient["planBlock"]["findFirst"]
+  >[0];
+  type FoundBlock = Awaited<
+    ReturnType<PlanBlockTransactionClient["planBlock"]["findFirst"]>
+  >;
+
+  /** One recorded statement: its arguments and the transaction client it ran on. */
+  interface BlockRecorded<A> {
+    args: A;
+    tx: PlanBlockTransactionClient;
+  }
+
+  interface BlockHarnessOptions {
+    plans?: PlanStoreRow[];
+    blocks?: BlockStoreRow[];
+    tasks?: TaskRow[];
+    /** Rewrites the read-back row, to show the response is read rather than echoed. */
+    mangleFound?: (row: NonNullable<FoundBlock>) => NonNullable<FoundBlock>;
+  }
+
+  interface BlockHarness {
+    client: PlanBlockClient;
+    plans: PlanStoreRow[];
+    blocks: BlockStoreRow[];
+    updateManys: BlockRecorded<UpdateManyArgs>[];
+    finds: BlockRecorded<FindBlockArgs>[];
+    trace: string[];
+    transactions: () => number;
+  }
+
+  /**
+   * A row-backed `PlanBlockClient` double, the same shape as `harness` above
+   * but over the narrower `PlanBlockTransactionClient`: `updateMany` and
+   * `findFirst` honour the ownership scope (`plan: { userId }`) a real
+   * `PlanBlock` row would enforce through the relation join, and both record
+   * the transaction client they ran on so a test can prove they share one.
+   */
+  function blockHarness(options: BlockHarnessOptions = {}): BlockHarness {
+    const plans = (options.plans ?? []).map((plan) => ({ ...plan }));
+    const blocks = (options.blocks ?? []).map((block) => ({ ...block }));
+    const tasks = options.tasks ?? [];
+
+    const updateManys: BlockRecorded<UpdateManyArgs>[] = [];
+    const finds: BlockRecorded<FindBlockArgs>[] = [];
+    const trace: string[] = [];
+    let transactions = 0;
+
+    function taskRow(taskId: string): TaskRow {
+      const row = tasks.find((candidate) => candidate.id === taskId);
+      expect(row, `expected a ${taskId} row behind the block`).toBeDefined();
+
+      return row as TaskRow;
+    }
+
+    function owns(block: BlockStoreRow, userId: string): boolean {
+      const plan = plans.find((candidate) => candidate.id === block.planId);
+
+      return plan !== undefined && plan.userId === userId;
+    }
+
+    function storedBlock(row: BlockStoreRow): NonNullable<FoundBlock> {
+      const owner = taskRow(row.taskId);
+      const plan = plans.find((candidate) => candidate.id === row.planId);
+      expect(plan, `expected a plan row behind ${row.planId}`).toBeDefined();
+
+      return {
+        id: row.id,
+        taskId: row.taskId,
+        scheduledStart: row.scheduledStart,
+        scheduledEnd: row.scheduledEnd,
+        sortOrder: row.sortOrder,
+        task: {
+          title: owner.title,
+          project: owner.project,
+          estimateMin: owner.estimateMin,
+          priority: owner.priority,
+        },
+        plan: { date: (plan as PlanStoreRow).date },
+      };
+    }
+
+    const runTransaction = async <T>(
+      run: (tx: PlanBlockTransactionClient) => Promise<T>,
+    ): Promise<T> => {
+      transactions += 1;
+      trace.push("begin");
+
+      const tx: PlanBlockTransactionClient = {
+        planBlock: {
+          updateMany: (args) => {
+            updateManys.push({ args, tx });
+            trace.push("updateMany");
+            const matches = blocks.filter(
+              (block) =>
+                block.id === args.where.id &&
+                owns(block, args.where.plan.userId),
+            );
+            for (const block of matches) {
+              Object.assign(block, args.data);
+            }
+
+            return Promise.resolve({ count: matches.length });
+          },
+          findFirst: (args) => {
+            finds.push({ args, tx });
+            trace.push("findFirst");
+            const row = blocks.find(
+              (block) =>
+                block.id === args.where.id &&
+                owns(block, args.where.plan.userId),
+            );
+            if (row === undefined) {
+              return Promise.resolve(null);
+            }
+
+            const found = storedBlock(row);
+
+            return Promise.resolve(
+              options.mangleFound === undefined
+                ? found
+                : options.mangleFound(found),
+            );
+          },
+        },
+      };
+
+      try {
+        const result = await run(tx);
+        trace.push("commit");
+
+        return result;
+      } catch (error) {
+        trace.push("rollback");
+        throw error;
+      }
+    };
+
+    const client: PlanBlockClient = { $transaction: runTransaction };
+
+    return {
+      client,
+      plans,
+      blocks,
+      updateManys,
+      finds,
+      trace,
+      transactions: () => transactions,
+    };
+  }
+
+  const BLOCK: BlockStoreRow = {
+    id: "block-1",
+    planId: "plan-1",
+    taskId: "task-1",
+    scheduledStart: at("09:00"),
+    scheduledEnd: at("09:30"),
+    sortOrder: 0,
+  };
+
+  /** One plan, one block, one task behind it — this user's, unless overridden. */
+  function baseHarness(
+    overrides: Partial<BlockHarnessOptions> = {},
+  ): BlockHarness {
+    return blockHarness({
+      plans: [{ id: "plan-1", userId: USER_ID, date: DAY }],
+      blocks: [BLOCK],
+      tasks: [task("task-1")],
+      ...overrides,
+    });
+  }
+
+  it("writes only the times when only times are given, scoped to this user's plan", async () => {
+    const h = baseHarness();
+    const newStart = at("10:00");
+    const newEnd = at("10:30");
+
+    const block = await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { scheduledStart: newStart, scheduledEnd: newEnd },
+      "UTC",
+      h.client,
+    );
+
+    const call = only(h.updateManys, "updateMany").args;
+    expect(call).toEqual({
+      where: { id: "block-1", plan: { userId: USER_ID } },
+      data: { scheduledStart: newStart, scheduledEnd: newEnd },
+    });
+    // Absent, not present-and-undefined: `toEqual` alone would miss a
+    // `sortOrder: undefined` sneaking into the statement.
+    expect("sortOrder" in call.data).toBe(false);
+    expect(block.scheduledStart).toBe(newStart.toISOString());
+    expect(block.scheduledEnd).toBe(newEnd.toISOString());
+  });
+
+  it("writes only sortOrder when only sortOrder is given", async () => {
+    const h = baseHarness();
+
+    const block = await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { sortOrder: 7 },
+      "UTC",
+      h.client,
+    );
+
+    const call = only(h.updateManys, "updateMany").args;
+    expect(call).toEqual({
+      where: { id: "block-1", plan: { userId: USER_ID } },
+      data: { sortOrder: 7 },
+    });
+    expect("scheduledStart" in call.data).toBe(false);
+    expect("scheduledEnd" in call.data).toBe(false);
+    expect(block.sortOrder).toBe(7);
+  });
+
+  it("writes all three fields when all three are given", async () => {
+    const h = baseHarness();
+    const newStart = at("11:00");
+    const newEnd = at("11:45");
+
+    const block = await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { scheduledStart: newStart, scheduledEnd: newEnd, sortOrder: 3 },
+      "UTC",
+      h.client,
+    );
+
+    expect(only(h.updateManys, "updateMany").args).toEqual({
+      where: { id: "block-1", plan: { userId: USER_ID } },
+      data: { scheduledStart: newStart, scheduledEnd: newEnd, sortOrder: 3 },
+    });
+    expect(block.scheduledStart).toBe(newStart.toISOString());
+    expect(block.scheduledEnd).toBe(newEnd.toISOString());
+    expect(block.sortOrder).toBe(3);
+  });
+
+  it("throws the house 404 when the id names another user's block", async () => {
+    const h = baseHarness();
+
+    const rejection = updatePlanBlock(
+      OTHER_USER_ID,
+      "block-1",
+      { sortOrder: 1 },
+      "UTC",
+      h.client,
+    );
+
+    await expect(rejection).rejects.toBeInstanceOf(AppError);
+    await expect(rejection).rejects.toMatchObject({
+      status: 404,
+      message: "Not Found",
+    });
+    // The ownership-scoped pre-check found nothing of this user's, so the
+    // write and the read-back never ran — and the stored row is untouched.
+    expect(h.finds).toHaveLength(1);
+    expect(h.updateManys).toHaveLength(0);
+    expect(h.blocks).toEqual([BLOCK]);
+  });
+
+  it("throws the house 404 for an id that names no block at all", async () => {
+    const h = baseHarness();
+
+    await expect(
+      updatePlanBlock(
+        USER_ID,
+        "no-such-block",
+        { sortOrder: 1 },
+        "UTC",
+        h.client,
+      ),
+    ).rejects.toMatchObject({ status: 404, message: "Not Found" });
+    expect(h.finds).toHaveLength(1);
+    expect(h.updateManys).toHaveLength(0);
+  });
+
+  it("reads the block back on the same transaction client the write ran on", async () => {
+    const h = baseHarness();
+
+    await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { sortOrder: 2 },
+      "UTC",
+      h.client,
+    );
+
+    expect(h.trace).toEqual([
+      "begin",
+      "findFirst",
+      "updateMany",
+      "findFirst",
+      "commit",
+    ]);
+    expect(h.finds[0]?.tx).toBe(h.updateManys[0]?.tx);
+    expect(h.finds[1]?.tx).toBe(h.updateManys[0]?.tx);
+    expect(h.transactions()).toBe(1);
+  });
+
+  it("returns the block as the transaction's read-back states it, not as echoed input", async () => {
+    // The write asks for `sortOrder: 5`; the read-back is rigged to answer
+    // something else, so a response built by merging the input into the old
+    // row — instead of actually reading the row back — would show 5 here.
+    const h = baseHarness({
+      mangleFound: (row) => ({ ...row, sortOrder: 99 }),
+    });
+
+    const block = await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { sortOrder: 5 },
+      "UTC",
+      h.client,
+    );
+
+    expect(block.sortOrder).toBe(99);
+  });
+
+  describe("the plan-day window on a times-patch", () => {
+    it("accepts times that fall inside the plan's day in a zone ahead of UTC", async () => {
+      // Tokyo is UTC+9 year-round, so the plan's day there runs from the
+      // previous UTC afternoon to this UTC afternoon — a window a naive
+      // same-UTC-day check would get wrong in both directions.
+      const h = baseHarness();
+      const newStart = new Date("2026-12-06T20:00:00.000Z");
+      const newEnd = new Date("2026-12-06T20:30:00.000Z");
+
+      const block = await updatePlanBlock(
+        USER_ID,
+        "block-1",
+        { scheduledStart: newStart, scheduledEnd: newEnd },
+        "Asia/Tokyo",
+        h.client,
+      );
+
+      expect(block.scheduledStart).toBe(newStart.toISOString());
+      expect(h.updateManys).toHaveLength(1);
+    });
+
+    it("rejects times inside the plan's own UTC calendar day but outside its day in the given zone", async () => {
+      // Still 2026-12-07 in UTC, but 04:00 UTC is only 2026-12-06T22:00 in
+      // America/Chicago (UTC-6 in December) — before that zone's midnight,
+      // so outside the window even though the raw UTC date matches `DAY`.
+      const h = baseHarness();
+
+      const rejection = updatePlanBlock(
+        USER_ID,
+        "block-1",
+        { scheduledStart: at("04:00"), scheduledEnd: at("04:30") },
+        "America/Chicago",
+        h.client,
+      );
+
+      await expect(rejection).rejects.toBeInstanceOf(AppError);
+      await expect(rejection).rejects.toMatchObject({
+        status: 400,
+        message: "Block times must fall on the plan's day",
+      });
+      // Caught before the write: nothing changed.
+      expect(h.updateManys).toHaveLength(0);
+      expect(h.blocks).toEqual([BLOCK]);
+    });
+
+    it("still answers 404, not 400, for a foreign block even with out-of-day times", async () => {
+      const h = baseHarness();
+
+      const rejection = updatePlanBlock(
+        OTHER_USER_ID,
+        "block-1",
+        { scheduledStart: at("04:00"), scheduledEnd: at("04:30") },
+        "America/Chicago",
+        h.client,
+      );
+
+      await expect(rejection).rejects.toMatchObject({
+        status: 404,
+        message: "Not Found",
+      });
+      // The ownership-scoped pre-check found nothing, so the window was never
+      // even checked.
+      expect(h.updateManys).toHaveLength(0);
+    });
+
+    it("skips the window check for a sortOrder-only patch", async () => {
+      // `BLOCK`'s own times (09:00-09:30 on `DAY`) are themselves inside any
+      // zone's version of that day, so this does not by itself prove the
+      // check was skipped — `h.updateManys` succeeding at all, with no times
+      // in the patch to validate, is the point: a sortOrder-only edit never
+      // reads or needs the plan's date for a window.
+      const h = baseHarness();
+
+      const block = await updatePlanBlock(
+        USER_ID,
+        "block-1",
+        { sortOrder: 9 },
+        "Pacific/Kiritimati",
+        h.client,
+      );
+
+      expect(block.sortOrder).toBe(9);
+      expect(h.updateManys).toHaveLength(1);
+    });
+
+    it("accepts a block spanning the whole day — both boundaries inclusive", async () => {
+      // America/Chicago is UTC-6 in December, so the plan's day runs exactly
+      // [2026-12-07T06:00Z, 2026-12-08T06:00Z]. Start at the first instant,
+      // end at the last: tightening either comparison to strict fails here,
+      // which is what pins the inclusivity decision (a block may end exactly
+      // at local midnight).
+      const h = baseHarness();
+      const dayStart = new Date("2026-12-07T06:00:00.000Z");
+      const dayEnd = new Date("2026-12-08T06:00:00.000Z");
+
+      const block = await updatePlanBlock(
+        USER_ID,
+        "block-1",
+        { scheduledStart: dayStart, scheduledEnd: dayEnd },
+        "America/Chicago",
+        h.client,
+      );
+
+      expect(block.scheduledStart).toBe(dayStart.toISOString());
+      expect(block.scheduledEnd).toBe(dayEnd.toISOString());
+    });
+
+    it("measures a DST-shortened day by its real midnights, not 24 hours", async () => {
+      // US DST starts 2026-03-08, so that day in America/Chicago runs 23
+      // hours: 2026-03-08T06:00Z (00:00 CST) to 2026-03-09T05:00Z (00:00
+      // CDT). A `dayStart + 24h` shortcut would run an hour past the real
+      // midnight and accept a block there; this pins that it is rejected.
+      const h = baseHarness({
+        plans: [
+          {
+            id: "plan-1",
+            userId: USER_ID,
+            date: new Date("2026-03-08T00:00:00.000Z"),
+          },
+        ],
+      });
+
+      const rejection = updatePlanBlock(
+        USER_ID,
+        "block-1",
+        {
+          // 23:45 CDT on the plan's day...
+          scheduledStart: new Date("2026-03-09T04:45:00.000Z"),
+          // ...but ending 00:30 CDT on the next local day, inside the hour a
+          // fixed 24-hour window would wrongly still cover.
+          scheduledEnd: new Date("2026-03-09T05:30:00.000Z"),
+        },
+        "America/Chicago",
+        h.client,
+      );
+      await expect(rejection).rejects.toMatchObject({ status: 400 });
+
+      // A block ending exactly at the real (23-hour) midnight is accepted.
+      const block = await updatePlanBlock(
+        USER_ID,
+        "block-1",
+        {
+          scheduledStart: new Date("2026-03-09T04:30:00.000Z"),
+          scheduledEnd: new Date("2026-03-09T05:00:00.000Z"),
+        },
+        "America/Chicago",
+        h.client,
+      );
+      expect(block.scheduledEnd).toBe("2026-03-09T05:00:00.000Z");
+    });
   });
 });

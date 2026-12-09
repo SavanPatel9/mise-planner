@@ -21,6 +21,8 @@ import type {
   TaskStatus,
 } from "@mise/shared";
 
+import { AppError } from "../errors.js";
+import { zonedTimeToUtc } from "../timezone.js";
 import {
   getFreeBlocksForDay,
   type DayFreeBusy,
@@ -151,11 +153,11 @@ type SortDirection = "asc";
 
 /**
  * The order a stored plan's blocks come back in: the order they were planned.
- * `sortOrder` alone is enough of a key for a plan written by one `planDay` at a
- * time — the write below numbers the rows of one plan consecutively from zero,
- * so no two share a value. Two `planDay` calls racing on the same day can leave
- * duplicated `sortOrder`s (see `planDay`); serializing them is the route layer's
- * job (M6-T4), not this `orderBy`'s.
+ * `sortOrder` alone is enough of a key — the write below numbers the rows of one
+ * plan consecutively from zero, so no two share a value, and two `planDay` calls
+ * for the same day are serialized on the plan row rather than interleaving their
+ * blocks (see `planDay`). A hand-edit can repeat a value across two blocks;
+ * `updatePlanBlock` says why that is the caller's arrangement to make.
  */
 const PLAN_BLOCK_ORDER_BY: { sortOrder: SortDirection } = { sortOrder: "asc" };
 
@@ -180,15 +182,21 @@ const PLAN_SELECT = {
 type PlanScope = { userId_date: { userId: string; date: Date } };
 
 /**
- * The plan row for a day, created if this is the day's first plan. `update` is
- * empty because a re-plan changes nothing *about* the plan row — the blocks it
- * owns are the whole change — and the upsert is here to return the row's id
- * either way.
+ * The plan row for a day, created if this is the day's first plan, and the
+ * statement that returns the row's id either way.
+ *
+ * A re-plan changes nothing *about* the plan row — the blocks it owns are the
+ * whole change — so `update` writes `date` back over the value the row already
+ * holds. The content is a no-op on purpose; what is not a no-op is that an
+ * `UPDATE` ran, which is how the statement takes the plan row's write lock
+ * before the blocks are touched. Naming a real column here, rather than
+ * leaving `update` empty, is what guarantees that write regardless of how
+ * Prisma compiles an empty one. See `planDay` for the race that buys.
  */
 type UpsertPlanArgs = {
   where: PlanScope;
   create: { userId: string; date: Date };
-  update: Record<string, never>;
+  update: { date: Date };
   select: typeof PLAN_SELECT;
 };
 
@@ -232,6 +240,55 @@ type FindOpenTasksArgs = {
 };
 
 /**
+ * One stored block, addressed by its id *and* the user whose plan holds it.
+ * `plan: { userId }` is a filter on the relation, which is the only way to name
+ * the user here — `PlanBlock` has no `userId` column — so a block of someone
+ * else's plan matches no row rather than matching and being checked afterwards.
+ */
+type PlanBlockScope = { id: string; plan: { userId: string } };
+
+/**
+ * A hand-edit's `data`, built by `toBlockUpdateData`: a key is present only
+ * when the request named the field. None of the three is nullable — a block
+ * without its times or its place in the order would not be a block.
+ */
+type BlockUpdateData = {
+  scheduledStart?: Date;
+  scheduledEnd?: Date;
+  sortOrder?: number;
+};
+
+type UpdateBlockArgs = {
+  where: PlanBlockScope;
+  data: BlockUpdateData;
+};
+
+/**
+ * A block row and its owning plan's `date`, joined into one read — the shape
+ * `updatePlanBlock` reads both before the write (to resolve the ownership
+ * check and the day a times-patch must land on) and after it (to echo what is
+ * actually stored). One select and one row shape for both, rather than a
+ * narrower one for each: the extra `plan.date` column costs nothing a second
+ * read wouldn't, and a block without a plan is not a reachable row —
+ * `PlanBlock.planId` is `NOT NULL`.
+ */
+type PlanBlockWithPlanDateRow = PlanBlockRow & { plan: { date: Date } };
+
+const PLAN_BLOCK_WITH_PLAN_DATE_SELECT = {
+  ...PLAN_BLOCK_SELECT,
+  plan: { select: { date: true } },
+} satisfies Record<
+  keyof PlanBlockWithPlanDateRow,
+  true | { select: BlockTaskSelect } | { select: { date: true } }
+>;
+
+/** The edited block read back, task and plan date included. */
+type FindBlockArgs = {
+  where: PlanBlockScope;
+  select: typeof PLAN_BLOCK_WITH_PLAN_DATE_SELECT;
+};
+
+/**
  * The statements the plan write issues *inside* its transaction. Narrowed to
  * those three so the transaction callback cannot reach for a client that is not
  * the transactional one.
@@ -244,6 +301,34 @@ export interface PlannerTransactionClient {
     deleteMany: (args: DeleteBlocksArgs) => Promise<{ count: number }>;
     createManyAndReturn: (args: CreateBlocksArgs) => Promise<BlockRow[]>;
   };
+}
+
+/**
+ * The statements `updatePlanBlock` issues inside *its* transaction. A second
+ * narrow pair rather than two more methods on `PlannerTransactionClient`, for
+ * the reason that interface exists at all: the plan write has no business
+ * editing a single block, and the block edit none deleting a day's worth.
+ */
+export interface PlanBlockTransactionClient {
+  planBlock: {
+    updateMany: (args: UpdateBlockArgs) => Promise<{ count: number }>;
+    findFirst: (
+      args: FindBlockArgs,
+    ) => Promise<PlanBlockWithPlanDateRow | null>;
+  };
+}
+
+/**
+ * The slice of the client `updatePlanBlock` uses: one transaction over the two
+ * statements above and nothing else. Its own type rather than a widened
+ * `PlannerClient`, because that one's `$transaction` is typed over
+ * `PlannerTransactionClient` and a single property cannot be two callback
+ * shapes at once.
+ */
+export interface PlanBlockClient {
+  $transaction: <T>(
+    run: (tx: PlanBlockTransactionClient) => Promise<T>,
+  ) => Promise<T>;
 }
 
 /**
@@ -278,6 +363,21 @@ export type FreeBusyLookup = (
   userId: string,
   date: Date,
 ) => Promise<DayFreeBusy>;
+
+/**
+ * A hand-edit of one stored block: new times, a new position in the order, or
+ * both. `Date`s rather than the DTO's ISO strings — the route parses the wire
+ * shape, and this module works in instants.
+ *
+ * The two times travel together or not at all, which the route schema enforces:
+ * a start without its end would silently change the block's length, and an end
+ * without its start could land before it.
+ */
+export interface UpdatePlanBlockInput {
+  scheduledStart?: Date;
+  scheduledEnd?: Date;
+  sortOrder?: number;
+}
 
 /** Options for `fitTasksIntoBlocks`. */
 export interface FitOptions {
@@ -527,16 +627,32 @@ function toDayPlanDto(
  * the same day cannot leave the first one's blocks behind or duplicate them. The
  * plan row itself survives — same id, same `[userId, date]` key.
  *
- * That guarantee is about *sequential* re-plans, which is what a single user
- * clicking "re-plan" does. Two `planDay` calls for one `[userId, date]`
- * overlapping in time are not covered: under Postgres' default READ COMMITTED
- * the later transaction's `deleteMany` cannot see rows the earlier one inserted
- * after its snapshot, so the day can end up with both plans' blocks and
- * repeated `sortOrder`s, and the upsert's find-then-create path can lose the
- * race on the `[userId, date]` unique index and surface a bare `P2002`. Neither
- * is fixed here — raising the isolation level would make every re-plan pay for
- * a race a single-user app only hits by double-click, and the fix belongs where
- * the requests arrive: M6-T4 serializes concurrent plan requests at the route.
+ * Two `planDay` calls for one `[userId, date]` overlapping in time are
+ * serialized here, by the upsert and not by the route layer. Its `update`
+ * rewrites the plan's `date` with the value already stored (`UpsertPlanArgs`),
+ * so the existing-row path issues an `UPDATE` on the plan row and holds that
+ * row's write lock for the rest of the transaction — taken *before* the
+ * `deleteMany` of the old blocks, which is the statement that has to see them.
+ * Under Postgres' default READ COMMITTED the second transaction blocks on that
+ * lock until the first commits, and the statements it runs afterwards take
+ * fresh snapshots: its `deleteMany` therefore finds the blocks the first
+ * transaction wrote and clears them, rather than inserting a second plan's
+ * blocks beside them with repeated `sortOrder`s. Last writer wins, and the day
+ * holds one whole plan either way. The lock is Postgres', not this process's,
+ * so it holds across instances — two serverless functions serving a
+ * double-click contend on the same row.
+ *
+ * What that does not cover is the *first* plan for a day: there is no plan row
+ * to lock yet, so two concurrent first requests both reach the insert. One
+ * wins; the other loses the `[userId, date]` unique index and surfaces Prisma's
+ * `P2002` on its find-then-write path. (If Prisma compiles this upsert to a
+ * native `INSERT ... ON CONFLICT DO UPDATE` instead, the loser blocks on the
+ * index and then takes the update path, which is the same serialization as
+ * above — this module does not depend on which it gets.) The route layer
+ * retries a `P2002` from this call once (M6-T4); by then the row exists, so the
+ * retry locks it. Raising the isolation level is still not the answer — it
+ * would make every re-plan pay for a race a single-user app only reaches by
+ * double-click.
  */
 export async function planDay(
   userId: string,
@@ -557,7 +673,9 @@ export async function planDay(
     const plan = await tx.dailyPlan.upsert({
       where: { userId_date: { userId, date } },
       create: { userId, date },
-      update: {},
+      // The same `date` the row already holds, written to lock the row — not a
+      // change to it. See `UpsertPlanArgs`.
+      update: { date },
       select: PLAN_SELECT,
     });
 
@@ -657,4 +775,185 @@ export async function getPlan(
     [],
     open.filter((task) => !planned.has(task.id)).toSorted(compareForPlanning),
   );
+}
+
+/**
+ * What a block id that matched no row of this user's gets. Worded exactly like
+ * the path-less 404 (`middleware/notFound.ts`) and like `services/tasks.ts`'s,
+ * so a block in someone else's plan reads the same as one that never existed —
+ * the response is no existence oracle.
+ */
+function planBlockNotFound(): AppError {
+  return new AppError(404, "Not Found");
+}
+
+/** What a times-patch landing outside the block's plan's own day gets. */
+const BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE =
+  "Block times must fall on the plan's day";
+
+/**
+ * Whether `scheduledStart`..`scheduledEnd` both fall within `planDate`'s local
+ * calendar day in `zone` — the same day `DailyPlan.date` holds for the block's
+ * own plan.
+ *
+ * The window is `[00:00, 24:00)` of that day *in `zone`*, not in UTC: a block
+ * is edited in the user's own clock, and `zonedTimeToUtc` is what turns each
+ * end into the UTC instant to compare against. `planDate` stands for the day
+ * through its UTC fields — the same `@db.Date` representation `toDayKey`
+ * reads — so the next day is built the same way, one UTC calendar day later,
+ * with no assumption about how long that local day actually runs: a 23- or
+ * 25-hour DST day is whatever `zonedTimeToUtc` says its midnights are, not a
+ * fixed 24 hours added to the first.
+ *
+ * `zone` must already be resolvable (`resolvableZoneOrDefault`, applied by
+ * the caller), the same contract `zonedTimeToUtc` documents.
+ */
+function withinPlanDay(
+  scheduledStart: Date,
+  scheduledEnd: Date,
+  planDate: Date,
+  zone: string,
+): boolean {
+  const dayStart = zonedTimeToUtc(planDate, 0, 0, zone);
+  const nextDay = new Date(
+    Date.UTC(
+      planDate.getUTCFullYear(),
+      planDate.getUTCMonth(),
+      planDate.getUTCDate() + 1,
+    ),
+  );
+  const dayEnd = zonedTimeToUtc(nextDay, 0, 0, zone);
+
+  return (
+    scheduledStart.getTime() >= dayStart.getTime() &&
+    scheduledEnd.getTime() <= dayEnd.getTime()
+  );
+}
+
+/**
+ * Translates a validated patch into Prisma's `data`. An absent key is left out
+ * entirely — Prisma leaves the column alone — and `=== undefined` is the test
+ * for absence rather than `in`, because JSON cannot carry an explicit
+ * `undefined` in the first place. Same shape of translation as
+ * `services/tasks.ts`'s `toUpdateData`, with no nullable field to clear.
+ */
+function toBlockUpdateData(input: UpdatePlanBlockInput): BlockUpdateData {
+  const data: BlockUpdateData = {};
+
+  if (input.scheduledStart !== undefined) {
+    data.scheduledStart = input.scheduledStart;
+  }
+  if (input.scheduledEnd !== undefined) {
+    data.scheduledEnd = input.scheduledEnd;
+  }
+  if (input.sortOrder !== undefined) {
+    data.sortOrder = input.sortOrder;
+  }
+
+  return data;
+}
+
+/**
+ * Applies a hand-edit to one block of this user's plan and returns the stored
+ * block. Throws a 404 when the id names no block this user owns, and a 400
+ * when a times-patch would move the block off its plan's own day.
+ *
+ * `zone` is the user's own stored timezone, already run through
+ * `resolvableZoneOrDefault` by the caller (`routes/plan.ts`'s `todayFor` does
+ * the same before calling `localDay`) — the day a hand-edit must stay inside
+ * is the plan's day *in that zone*, not in UTC, and this function has no
+ * clock of its own to resolve a fallback with.
+ *
+ * Four statements, all inside the one transaction, in this order:
+ *
+ * 1. A `findFirst` scoped by `PlanBlockScope` — id *and* `plan: { userId }` —
+ *    reads the block and its plan's `date` together. This runs *before* the
+ *    write on purpose: it is both the ownership check and, for a times-patch,
+ *    the source of the day `withinPlanDay` validates against, and running it
+ *    first means a block that is not this user's 404s before a window check
+ *    ever runs — a foreign block with out-of-day times still 404s, never
+ *    400s, which would otherwise leak that the id exists.
+ * 2. If both `scheduledStart` and `scheduledEnd` are in the patch (the route
+ *    schema guarantees they travel together or not at all), `withinPlanDay`
+ *    checks them against the date statement 1 read. A `sortOrder`-only patch
+ *    has no times to check and skips this.
+ * 3. `updateMany`, for `updateTask`'s reason (`services/tasks.ts`) and one
+ *    more that is this model's own: `update` takes a unique `where`, `id` is
+ *    the only unique `PlanBlock` has, and the user is not on the row at all —
+ *    so scoping an `update` would mean reading the block's plan and comparing
+ *    `userId` in application code, a check that can be forgotten. `updateMany`
+ *    carries the ownership join in the statement and writes nothing when it
+ *    does not match. Statement 1 matching does not make that dead code: the
+ *    pre-read takes no lock, so a concurrent re-plan's `deleteMany` can commit
+ *    in the window between the two statements, and the zero-count branch is
+ *    how that surfaces as a 404 rather than a write no one checked.
+ * 4. A second `findFirst`, the read-back: the cost of `updateMany` returning a
+ *    count instead of the row, paid in the same transaction so there is no
+ *    window in which another writer's value is the one reported.
+ *
+ * What this does not do is re-fit the day. A block moved on top of its
+ * neighbour, or given a `sortOrder` a sibling already holds, is stored as asked:
+ * this is the edit that overrides the planner, and nudging the neighbours to
+ * keep the day tidy would leave an arrangement that is neither the user's nor
+ * the planner's. A patch that names no field at all is a no-op the route schema
+ * rejects before it arrives here; reaching this function it would read the block
+ * back unchanged.
+ */
+export async function updatePlanBlock(
+  userId: string,
+  id: string,
+  input: UpdatePlanBlockInput,
+  zone: string,
+  client: PlanBlockClient = prisma,
+): Promise<PlanBlockDto> {
+  const data = toBlockUpdateData(input);
+
+  return client.$transaction(async (tx) => {
+    const existing = await tx.planBlock.findFirst({
+      where: { id, plan: { userId } },
+      select: PLAN_BLOCK_WITH_PLAN_DATE_SELECT,
+    });
+    if (existing === null) {
+      throw planBlockNotFound();
+    }
+
+    if (
+      input.scheduledStart !== undefined &&
+      input.scheduledEnd !== undefined
+    ) {
+      if (
+        !withinPlanDay(
+          input.scheduledStart,
+          input.scheduledEnd,
+          existing.plan.date,
+          zone,
+        )
+      ) {
+        throw new AppError(400, BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE);
+      }
+    }
+
+    const { count } = await tx.planBlock.updateMany({
+      where: { id, plan: { userId } },
+      data,
+    });
+    if (count === 0) {
+      // Reachable: the `findFirst` above takes no row lock, so under READ
+      // COMMITTED a concurrent `planDay`'s `deleteMany` can commit between
+      // the two statements. The row is then gone, and "gone" is a 404.
+      throw planBlockNotFound();
+    }
+
+    const row = await tx.planBlock.findFirst({
+      where: { id, plan: { userId } },
+      select: PLAN_BLOCK_WITH_PLAN_DATE_SELECT,
+    });
+    if (row === null) {
+      // Unreachable while the transaction holds the row it just wrote; treated
+      // as "gone" rather than asserted, so a surprise is a 404 and not a 500.
+      throw planBlockNotFound();
+    }
+
+    return toPlanBlockDto(row, row.task);
+  });
 }

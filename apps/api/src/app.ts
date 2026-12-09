@@ -15,6 +15,7 @@ import { rollover } from "./middleware/rollover.js";
 import { createAuthRouter } from "./routes/auth.js";
 import { createDumpRouter } from "./routes/dump.js";
 import { healthRouter } from "./routes/health.js";
+import { createPlanRouter } from "./routes/plan.js";
 import { sessionsRouter } from "./routes/sessions.js";
 import { settingsRouter } from "./routes/settings.js";
 import { tasksRouter } from "./routes/tasks.js";
@@ -104,6 +105,9 @@ export function createApp(options: CreateAppOptions = {}) {
   // its own: each app gets its own parse budget, keyed by user id below the
   // gate rather than by address.
   app.use("/api/dump", createDumpRouter());
+  // Same reason as the dump router: `POST /today` carries its own per-user
+  // rate limiter.
+  app.use("/api/plan", createPlanRouter());
 
   app.use(notFound);
   app.use(errorHandler);

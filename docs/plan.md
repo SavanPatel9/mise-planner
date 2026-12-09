@@ -821,9 +821,9 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - Persists one `DailyPlan` per `userId`+date with ordered `PlanBlock` rows in a transaction; re-planning replaces blocks rather than duplicating them.
     - Tasks without an estimate get a documented default duration.
 
-- [ ] **M6-T4 — Plan routes**
+- [x] **M6-T4 — Plan routes** — done 2026-12-09 (on branch `m6-t4`, awaiting human review + merge; 944 api tests green, typecheck/lint clean; live-smoked against dev Neon + real Google Calendar: 401/204/200 paths, 4 rounds of concurrent double-POSTs → exactly one `DailyPlan` row DB-verified, PATCH happy/400/404 paths, 21st POST in 5 min → 429. The concurrent-POST race is closed in the service, not the route: `planDay`'s upsert now writes `date` so the existing-row path takes a row lock before `deleteMany`; first-plan-of-day INSERTs can still race, loser throws P2002, route retries once. Gate-1 additions beyond the declared file list: `routes/plan.schema.ts` + test (strict PATCH schema, times both-or-neither per Savan's call), `services/planner.ts` + test (serialization + `updatePlanBlock` with ownership via the plan join, times constrained to the plan's user-local day), `timezone.ts` + test (`localDay`, unusable-zone fallback to UTC). Deferred to M6-T5: error `code` field on the re-auth 503 `ApiError`.)
   - depends-on: M6-T3
-  - files: `apps/api/src/routes/plan.ts`, `apps/api/src/routes/plan.test.ts`
+  - files: `apps/api/src/routes/plan.ts`, `apps/api/src/routes/plan.test.ts`, plus `apps/api/src/routes/plan.schema.ts`(+test), `apps/api/src/services/planner.ts`(+test), `apps/api/src/timezone.ts`(+test), `apps/api/src/app.ts`
   - accept:
     - `GET /api/plan/today` returns the stored plan (or null), `POST /api/plan/today` generates/regenerates it, `PATCH /api/plan/blocks/:id` adjusts a block's times or order.
     - All reads and writes are scoped by `userId`; another user's plan or block returns `404`.
