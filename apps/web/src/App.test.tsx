@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -18,8 +19,10 @@ const LOGOUT = "/api/auth/logout";
 const SETTINGS = "/api/settings";
 const TASKS = "/api/tasks";
 const TASKS_BULK = "/api/tasks/bulk";
+const SESSIONS = "/api/sessions";
 const ACTIVE_SESSION = "/api/sessions/active";
 const DUMP_PARSE = "/api/dump/parse";
+const PLAN_TODAY = "/api/plan/today";
 
 /** One parsed row, for the capture-screen draft tests; the shape is pinned in `Dump.test.tsx`. */
 const PARSED_TASK = {
@@ -29,6 +32,52 @@ const PARSED_TASK = {
   priority: 2,
   dueAt: null,
 };
+
+/** A stored plan, for the plan-view tests; the shape is pinned in `Plan.test.tsx`. */
+const DAY_PLAN = {
+  id: "p1",
+  date: "2026-11-22",
+  blocks: [
+    {
+      id: "b1",
+      taskId: "t1",
+      title: "Write spec",
+      project: null,
+      estimateMin: 30,
+      priority: 2,
+      scheduledStart: "2026-11-22T14:00:00.000Z",
+      scheduledEnd: "2026-11-22T14:30:00.000Z",
+      sortOrder: 0,
+    },
+  ],
+  busy: [],
+  overflow: [],
+};
+
+/** What `POST /api/sessions` answers a start from a plan block with. */
+const startedSession = () => ({
+  id: "s1",
+  plannedMin: 30,
+  startedAt: new Date().toISOString(),
+  tasks: [
+    {
+      taskId: "t1",
+      title: "Write spec",
+      project: null,
+      estimateMin: 30,
+      priority: 2,
+      outcome: null,
+      note: null,
+      lastNote: null,
+    },
+  ],
+  openSegment: {
+    id: "seg1",
+    taskId: "t1",
+    startedAt: new Date().toISOString(),
+    endedAt: null,
+  },
+});
 
 const fetchMock = vi.fn<typeof fetch>();
 
@@ -480,6 +529,7 @@ describe("App shell navigation", () => {
   const settingsToggle = () => screen.getByRole("button", { name: "Settings" });
   const todayNav = () => screen.getByRole("button", { name: "Today" });
   const captureNav = () => screen.getByRole("button", { name: "Capture" });
+  const planNav = () => screen.getByRole("button", { name: "Plan" });
   /**
    * Matched on the start of the name: with a session open the nav item is
    * called "Focus, session active", and both spellings are this one control.
@@ -582,6 +632,70 @@ describe("App shell navigation", () => {
       await screen.findByRole("heading", { name: "Capture", level: 2 }),
     ).toBeInTheDocument();
     expect(captureNav()).toHaveAttribute("aria-current", "page");
+  });
+
+  it("lists the views in the day's order, which is also tab order", async () => {
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    // The dump is the morning's first move, the plan is what it turns into,
+    // and the list is what you come back to all day.
+    expect(
+      within(screen.getByRole("navigation", { name: "Views" }))
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Capture", "Plan", "Today", "Focus", "Settings"]);
+  });
+
+  it("reaches the plan screen from the header", async () => {
+    route({ [ME]: ok(USER), [PLAN_TODAY]: ok(DAY_PLAN) });
+    await renderShell();
+
+    fireEvent.click(planNav());
+
+    expect(main()).toHaveAccessibleName("Plan");
+    expect(
+      await screen.findByRole("heading", { name: "Plan", level: 2 }),
+    ).toBeInTheDocument();
+    expect(planNav()).toHaveAttribute("aria-current", "page");
+    // The screen does its own read on arrival, and draws what it got.
+    expect(await screen.findByText("Write spec")).toBeInTheDocument();
+  });
+
+  it("offers to plan the day when the plan screen finds none stored", async () => {
+    route({ [ME]: ok(USER), [PLAN_TODAY]: noContent });
+    await renderShell();
+
+    fireEvent.click(planNav());
+
+    expect(
+      await screen.findByRole("button", { name: "Plan my day" }),
+    ).toBeInTheDocument();
+  });
+
+  it("marks the focus nav item when a block opens a session", async () => {
+    route({
+      [ME]: ok(USER),
+      [PLAN_TODAY]: ok(DAY_PLAN),
+      [SESSIONS]: json(201, startedSession()),
+    });
+    await renderShell();
+
+    fireEvent.click(planNav());
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^start session on/i }),
+    );
+
+    // Handed over to the screen that runs it…
+    expect(
+      await screen.findByRole("heading", { name: "Focus", level: 2 }),
+    ).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Focus");
+    // …and the shell's own dot describes the session the block opened, which
+    // only works because the start is reported up rather than kept there.
+    await waitFor(() => {
+      expect(focusNav()).toHaveAccessibleName(/session active/i);
+    });
   });
 
   it("keeps the capture draft while you glance at the task list", async () => {

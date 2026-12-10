@@ -7,6 +7,7 @@ import { useAuth } from "./auth/authContext";
 import { stripAuthErrorParam } from "./auth/authError";
 import { Dump, type DumpState } from "./pages/Dump";
 import { Focus } from "./pages/Focus";
+import { Plan } from "./pages/Plan";
 import { Settings } from "./pages/Settings";
 import { SignIn } from "./pages/SignIn";
 import { Tasks } from "./pages/Tasks";
@@ -47,11 +48,12 @@ function AuthGate() {
   return <AppShell user={state.user} onSignOut={signOut} />;
 }
 
-/** Which screen the shell is showing. No router: there are four of them. */
-type View = "capture" | "today" | "focus" | "settings";
+/** Which screen the shell is showing. No router: there are five of them. */
+type View = "capture" | "plan" | "today" | "focus" | "settings";
 
 const VIEW_LABELS: Record<View, string> = {
   capture: "Capture",
+  plan: "Plan",
   today: "Today",
   focus: "Focus",
   settings: "Settings",
@@ -59,10 +61,17 @@ const VIEW_LABELS: Record<View, string> = {
 
 /**
  * Nav order, which is also tab order: the day's order, so capture comes first
- * even though the shell opens on the task list — the dump is the morning's
- * first move, and the list is what you come back to all day.
+ * and planning second even though the shell opens on the task list — the dump
+ * is the morning's first move, the plan is what it turns into, and the list is
+ * what you come back to all day.
  */
-const VIEWS: readonly View[] = ["capture", "today", "focus", "settings"];
+const VIEWS: readonly View[] = [
+  "capture",
+  "plan",
+  "today",
+  "focus",
+  "settings",
+];
 
 /**
  * A capture screen with nothing in it and nothing in flight: the shell's
@@ -184,7 +193,7 @@ function AppShell({
 
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Wraps rather than overflows: five controls plus the identity block
+      {/* Wraps rather than overflows: six controls plus the identity block
           do not fit a 375px viewport, so they drop onto a second line there
           instead of pushing past the edge. Padding is left matching `main`'s
           at every width. */}
@@ -201,7 +210,7 @@ function AppShell({
         {/* `shrink-0` still holds, so the buttons stack whole rather than
             being squeezed narrower than their labels. */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {/* One button per view rather than a toggle: there are four of them
+          {/* One button per view rather than a toggle: there are five of them
               now, and `aria-current` says which one you are on. */}
           <nav aria-label="Views" className="flex flex-wrap items-center gap-2">
             {VIEWS.map((item) => (
@@ -270,6 +279,17 @@ function AppShell({
             state={dumpState}
             onStateChange={setDumpState}
             onSaved={handleDumpSaved}
+          />
+        ) : null}
+        {view === "plan" ? (
+          // A block that starts a session reports it here, so the nav dot
+          // describes it and `Focus` takes it as its initial data, and then
+          // hands the user over to the screen that runs it.
+          <Plan
+            onSessionStarted={setSession}
+            onGoToFocus={() => {
+              setView("focus");
+            }}
           />
         ) : null}
         {view === "today" ? <Tasks /> : null}

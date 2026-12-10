@@ -58,3 +58,18 @@ export interface DayPlanDto {
   busy: BusyIntervalDto[];
   overflow: Task[];
 }
+
+/**
+ * `PATCH /api/plan/blocks/:id` body: a hand-edit to one stored block, every
+ * field optional so a caller sends only what it's changing.
+ *
+ * `scheduledStart`/`scheduledEnd` are ISO strings, both-or-neither per
+ * `updatePlanBlockSchema` (`apps/api/src/routes/plan.schema.ts`) — the API
+ * rejects a request naming one without the other, since a lone time could
+ * invert a block's slot against whichever value is still on the row.
+ */
+export interface UpdatePlanBlockInput {
+  scheduledStart?: string;
+  scheduledEnd?: string;
+  sortOrder?: number;
+}

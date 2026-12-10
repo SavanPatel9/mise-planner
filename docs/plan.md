@@ -829,7 +829,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - All reads and writes are scoped by `userId`; another user's plan or block returns `404`.
     - Concurrent `POST /api/plan/today` requests for the same day are serialized (or made idempotent) — `planDay` documents a READ COMMITTED race that can duplicate blocks / surface P2002; the service deferred serialization to this route layer.
 
-- [ ] **M6-T5 — Web day-plan timeline** (parallel-ok with M7-T1)
+- [x] **M6-T5 — Web day-plan timeline** (parallel-ok with M7-T1) — done 2026-12-10 (on branch `m6-t5`, awaiting human review + merge; 327 web + 944 api tests green, typecheck/lint/format clean; live-smoked in the browser against dev Neon + real Google Calendar: POST/re-plan, busy context, overflow, inline edit persisted across reload, end-before-start field error, start-session → Focus and the 409 → Go to Focus path. Gate-1 additions beyond the declared file list: `packages/shared/src/plan.ts` `UpdatePlanBlockInput`, `apps/web/src/components/planTimelineGeometry.ts`(+test) — pure window/geometry/time helpers (named to avoid a case-insensitive-FS clash with `PlanTimeline.tsx`), `App.tsx` nav (Capture, Plan, Today, Focus, Settings per Savan's call). Review fix: proportional card positioning clipped short blocks — cards now normal flow, proportionality kept only in a thin non-interactive day bar. Still deferred from M6-T4: error `code` field on the re-auth 503 `ApiError` — Savan chose a separate task.)
   - depends-on: M6-T4
   - files: `apps/web/src/pages/Plan.tsx`, `apps/web/src/components/PlanTimeline.tsx`, `apps/web/src/api/plan.ts`
   - accept:

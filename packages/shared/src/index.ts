@@ -7,7 +7,12 @@ export type {
   ParseDumpResponse,
   ParsedTask,
 } from "./parsedTask.js";
-export type { BusyIntervalDto, DayPlanDto, PlanBlockDto } from "./plan.js";
+export type {
+  BusyIntervalDto,
+  DayPlanDto,
+  PlanBlockDto,
+  UpdatePlanBlockInput,
+} from "./plan.js";
 export type {
   ActiveSessionDto,
   EndedSessionDto,
