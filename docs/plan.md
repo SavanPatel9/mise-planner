@@ -840,7 +840,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## M7 — End-of-day summary
 
-- [ ] **M7-T1 — Summary service and route**
+- [x] **M7-T1 — Summary service and route** — done 2026-12-10 (on branch `m7-t1`, awaiting human review + merge; 998 api tests green incl. 54 new, typecheck/lint/format clean; live-smoked against dev Neon on an isolated port: 401 unauth, 400 garbage date, 200 today with real clamped-open-segment data, 200 empty shape on a past day. Gate-1 additions beyond the declared file list: `packages/shared/src/summary.ts` DTO (+barrel), `apps/api/src/routes/summary.schema.ts`, `apps/api/src/services/summary.test.ts`. Approved deviation: today-default resolved in `getDaySummary`, not the route — one `User` read. Semantics for M7-T2 display copy: latest SessionTask wins wholesale, so a later no-outcome row shadows an earlier same-day DONE in `counts.completed`; `counts.deferred` is as-of-now, not frozen to the queried day; a segment left open days ago reports a full day on intervening past days.)
   - depends-on: M4-T4, M6-T1
   - files: `apps/api/src/services/summary.ts`, `apps/api/src/routes/summary.ts`, `apps/api/src/routes/summary.test.ts`
   - accept:
