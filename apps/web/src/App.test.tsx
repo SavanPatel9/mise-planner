@@ -23,6 +23,7 @@ const SESSIONS = "/api/sessions";
 const ACTIVE_SESSION = "/api/sessions/active";
 const DUMP_PARSE = "/api/dump/parse";
 const PLAN_TODAY = "/api/plan/today";
+const SUMMARY = "/api/summary";
 
 /** One parsed row, for the capture-screen draft tests; the shape is pinned in `Dump.test.tsx`. */
 const PARSED_TASK = {
@@ -52,6 +53,26 @@ const DAY_PLAN = {
   ],
   busy: [],
   overflow: [],
+};
+
+/**
+ * One day's summary, for the summary-view test; the shape and its formatting
+ * are pinned in `Summary.test.tsx`.
+ */
+const DAY_SUMMARY = {
+  date: "2026-11-22",
+  tasks: [
+    {
+      taskId: "t1",
+      title: "Write spec",
+      plannedMin: 30,
+      actualMin: 25,
+      outcome: "DONE",
+      note: null,
+    },
+  ],
+  totals: { planned: 30, actual: 25, unplanned: 0 },
+  counts: { completed: 1, deferred: 0 },
 };
 
 /** What `POST /api/sessions` answers a start from a plan block with. */
@@ -530,6 +551,7 @@ describe("App shell navigation", () => {
   const todayNav = () => screen.getByRole("button", { name: "Today" });
   const captureNav = () => screen.getByRole("button", { name: "Capture" });
   const planNav = () => screen.getByRole("button", { name: "Plan" });
+  const summaryNav = () => screen.getByRole("button", { name: "Summary" });
   /**
    * Matched on the start of the name: with a session open the nav item is
    * called "Focus, session active", and both spellings are this one control.
@@ -639,12 +661,14 @@ describe("App shell navigation", () => {
     await renderShell();
 
     // The dump is the morning's first move, the plan is what it turns into,
-    // and the list is what you come back to all day.
+    // the list is what you come back to all day, and the summary is where the
+    // day ends — which puts it after Focus and before Settings, the one item
+    // that is not part of the day at all.
     expect(
       within(screen.getByRole("navigation", { name: "Views" }))
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual(["Capture", "Plan", "Today", "Focus", "Settings"]);
+    ).toEqual(["Capture", "Plan", "Today", "Focus", "Summary", "Settings"]);
   });
 
   it("reaches the plan screen from the header", async () => {
@@ -671,6 +695,36 @@ describe("App shell navigation", () => {
     expect(
       await screen.findByRole("button", { name: "Plan my day" }),
     ).toBeInTheDocument();
+  });
+
+  it("reaches the summary screen from the header", async () => {
+    route({ [ME]: ok(USER), [SUMMARY]: ok(DAY_SUMMARY) });
+    await renderShell();
+
+    fireEvent.click(summaryNav());
+
+    expect(main()).toHaveAccessibleName("Summary");
+    expect(
+      await screen.findByRole("heading", { name: "Summary", level: 2 }),
+    ).toBeInTheDocument();
+    expect(summaryNav()).toHaveAttribute("aria-current", "page");
+    expect(
+      screen.queryByRole("heading", { name: "Today" }),
+    ).not.toBeInTheDocument();
+    // The screen does its own read on arrival, for a named day, and draws what
+    // it got.
+    expect(await screen.findByText("Write spec")).toBeInTheDocument();
+    expect(
+      fetchMock.mock.calls
+        .map(([input]) => String(input))
+        .filter((url) => url.startsWith(`${SUMMARY}?date=`)),
+    ).toHaveLength(1);
+
+    fireEvent.click(todayNav());
+
+    // Every view stays one click away from every other.
+    expect(main()).toHaveAccessibleName("Today");
+    expect(summaryNav()).not.toHaveAttribute("aria-current");
   });
 
   it("marks the focus nav item when a block opens a session", async () => {

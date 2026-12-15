@@ -10,6 +10,7 @@ import { Focus } from "./pages/Focus";
 import { Plan } from "./pages/Plan";
 import { Settings } from "./pages/Settings";
 import { SignIn } from "./pages/SignIn";
+import { Summary } from "./pages/Summary";
 import { Tasks } from "./pages/Tasks";
 import { useDetectedTimezone } from "./settings/useDetectedTimezone";
 
@@ -48,14 +49,15 @@ function AuthGate() {
   return <AppShell user={state.user} onSignOut={signOut} />;
 }
 
-/** Which screen the shell is showing. No router: there are five of them. */
-type View = "capture" | "plan" | "today" | "focus" | "settings";
+/** Which screen the shell is showing. No router: there are six of them. */
+type View = "capture" | "plan" | "today" | "focus" | "summary" | "settings";
 
 const VIEW_LABELS: Record<View, string> = {
   capture: "Capture",
   plan: "Plan",
   today: "Today",
   focus: "Focus",
+  summary: "Summary",
   settings: "Settings",
 };
 
@@ -70,6 +72,7 @@ const VIEWS: readonly View[] = [
   "plan",
   "today",
   "focus",
+  "summary",
   "settings",
 ];
 
@@ -193,7 +196,7 @@ function AppShell({
 
   return (
     <div className="min-h-screen bg-slate-50">
-      {/* Wraps rather than overflows: six controls plus the identity block
+      {/* Wraps rather than overflows: seven controls plus the identity block
           do not fit a 375px viewport, so they drop onto a second line there
           instead of pushing past the edge. Padding is left matching `main`'s
           at every width. */}
@@ -210,7 +213,7 @@ function AppShell({
         {/* `shrink-0` still holds, so the buttons stack whole rather than
             being squeezed narrower than their labels. */}
         <div className="flex shrink-0 flex-wrap items-center gap-2">
-          {/* One button per view rather than a toggle: there are five of them
+          {/* One button per view rather than a toggle: there are six of them
               now, and `aria-current` says which one you are on. */}
           <nav aria-label="Views" className="flex flex-wrap items-center gap-2">
             {VIEWS.map((item) => (
@@ -296,6 +299,7 @@ function AppShell({
         {view === "focus" ? (
           <Focus session={session} onSessionChange={setSession} />
         ) : null}
+        {view === "summary" ? <Summary /> : null}
         {view === "settings" ? <Settings /> : null}
       </main>
     </div>

@@ -848,7 +848,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
     - Open segments on the queried day are excluded or clamped to now, not counted as zero-length.
     - Scoped by `userId`; returns an empty-but-valid shape for a day with no data.
 
-- [ ] **M7-T2 — Web end-of-day summary screen**
+- [x] **M7-T2 — Web end-of-day summary screen** — done 2026-12-14 (on branch `m7-t2`, awaiting human review + merge; 391 web tests green incl. 63 new, typecheck/lint/format clean; live-smoked twice in signed-in Chrome against the dev stack — date param correct on every navigation, empty/error/deferred states exercised for real. Beyond the declared file list: `apps/web/src/components/summaryFormat.ts` (+tests), `Summary.test.tsx`, nav wiring in `App.tsx` (+test). Gate-1 amendments: Summary inserted before Settings without reordering tabs; no back-limit on the picker. Gate-2 product calls: empty days show a live "N tasks deferred and waiting." line; typed future dates clamp to today. Fix loop caught and fixed: focus dropped to body when Next disabled itself (live-verified fix), missing result announcement (persistent role="status"), clamp-onto-today stranded spinner, keyboard-scrollable table wrapper. Known follow-ups: per-keystroke fetch on partially-typed dates (debounce ticket); 375px visual pass not runnable in sandbox, wrapper CSS verified by inspection.)
   - depends-on: M7-T1
   - files: `apps/web/src/pages/Summary.tsx`, `apps/web/src/api/summary.ts`
   - accept:
