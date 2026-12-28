@@ -542,6 +542,69 @@ describe("the plan router", () => {
         expect(planner.planDay).toHaveBeenCalledTimes(1);
       });
 
+      // F14: a task hard-deleted between `planDay`'s task read and its block
+      // insert fails the insert's foreign key.
+      function foreignKeyViolation(): Prisma.PrismaClientKnownRequestError {
+        return new Prisma.PrismaClientKnownRequestError(
+          "Foreign key constraint violated on the constraint: `PlanBlock_taskId_fkey`",
+          { code: "P2003", clientVersion: "test" },
+        );
+      }
+
+      it("retries a P2003 once, against a fresh read, and serves that plan", async () => {
+        const plan = fixtureDayPlan();
+        planner.planDay
+          .mockRejectedValueOnce(foreignKeyViolation())
+          .mockResolvedValueOnce(plan);
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/plan/today")
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual(plan);
+        // A whole second call, which is what re-reads the tasks.
+        expect(planner.planDay).toHaveBeenCalledTimes(2);
+      });
+
+      it("answers a second P2003 with a 409, never a 500, and stops there", async () => {
+        const errorSpy = vi
+          .spyOn(console, "error")
+          .mockImplementation(() => {});
+        planner.planDay.mockRejectedValue(foreignKeyViolation());
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/plan/today")
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(409);
+        expect(response.body).toEqual({
+          error:
+            "Your tasks changed while the day was being planned. Try again.",
+        });
+        expect(planner.planDay).toHaveBeenCalledTimes(2);
+        // An anticipated outcome, so nothing is logged as a fault — and the
+        // constraint's name stays off the wire.
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(JSON.stringify(response.body)).not.toContain("fkey");
+      });
+
+      it("answers a P2003 on the retry of a P2002 with the same 409", async () => {
+        planner.planDay
+          .mockRejectedValueOnce(uniqueConstraintViolation())
+          .mockRejectedValueOnce(foreignKeyViolation());
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/plan/today")
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(409);
+        expect(planner.planDay).toHaveBeenCalledTimes(2);
+      });
+
       it("does not retry a Prisma error of a different code", async () => {
         vi.spyOn(console, "error").mockImplementation(() => {});
         planner.planDay.mockRejectedValue(

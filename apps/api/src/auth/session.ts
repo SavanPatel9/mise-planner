@@ -65,6 +65,56 @@ export interface SessionMiddlewareOptions {
   store?: session.Store;
 }
 
+/**
+ * The Postgres store this process built, kept so `pruneExpiredSessions` can
+ * reach it. `null` until `createSessionMiddleware` builds the default store,
+ * and for good when a store was injected — a test's memory store has nothing
+ * to sweep.
+ */
+let postgresStore: connectPgSimple.PGStore | null = null;
+
+/**
+ * Deletes expired rows from `user_sessions`, in the background.
+ *
+ * The store prunes on a timer of its own, but a timer does not survive a
+ * serverless function being frozen between requests, so expired rows — and
+ * the anonymous ones a revoked sign-in leaves behind (`deserializeUser`) —
+ * would otherwise sit there indefinitely. `middleware/rollover.ts` calls this
+ * from the request that wins the day's rollover claim instead.
+ *
+ * The store's own `pruneSessions`, not SQL written here: its statement is
+ * `DELETE … WHERE expire < now`, so only rows past their expiry go, and a live
+ * session is never touched. It is the one statement in the API that is not
+ * scoped by `userId`: this table is the session store's, it has no user
+ * column, and an expired row belongs to nobody who could still use it.
+ *
+ * Fire and log: returns at once, never throws, and a failure costs one line
+ * naming the error's class only — a pg error's message and fields can carry
+ * the connection string, and a row here is a session id.
+ */
+export function pruneExpiredSessions(): void {
+  if (postgresStore === null) {
+    return;
+  }
+
+  const logFailure = (error: unknown): void => {
+    console.error(
+      "[api] session prune failed:",
+      error instanceof Error ? error.constructor.name : typeof error,
+    );
+  };
+
+  try {
+    postgresStore.pruneSessions((error?: Error | null) => {
+      if (error) {
+        logFailure(error);
+      }
+    });
+  } catch (error) {
+    logFailure(error);
+  }
+}
+
 function createPostgresStore(): session.Store {
   const PgStore = connectPgSimple(session);
 
@@ -83,7 +133,7 @@ function createPostgresStore(): session.Store {
     console.error("[api] session store pool error:", error.message);
   });
 
-  return new PgStore({
+  postgresStore = new PgStore({
     pool,
     // Owned entirely by connect-pg-simple at runtime. It must never appear in
     // schema.prisma, which already has an unrelated "Session" model (Pomodoro);
@@ -101,6 +151,8 @@ function createPostgresStore(): session.Store {
       );
     },
   });
+
+  return postgresStore;
 }
 
 /**

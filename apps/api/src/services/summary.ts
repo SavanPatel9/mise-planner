@@ -27,8 +27,8 @@ import type { TaskStatus } from "@mise/shared";
 
 import {
   localDay,
+  localDayStart,
   resolvableZoneOrDefault,
-  zonedTimeToUtc,
 } from "../timezone.js";
 
 const MINUTE_MS = 60_000;
@@ -580,15 +580,18 @@ function toDayKey(date: Date): string {
 }
 
 /**
- * The UTC window a local calendar day occupies, built the way `withinPlanDay`
+ * The UTC window a local calendar day occupies, built the way `fieldsOutsidePlanDay`
  * (`services/planner.ts`) builds the day it checks against: `date` stands for
  * the day through its UTC fields — the `@db.Date` representation — the next day
- * is one UTC calendar day later, and `zonedTimeToUtc` turns each local midnight
- * into an instant. Never a fixed `+24h`: a DST day is 23 or 25 hours long, and
- * adding a day to the *fields* is what keeps both ends on their own midnight.
+ * is one UTC calendar day later, and `localDayStart` turns each into the
+ * instant that day begins. Never a fixed `+24h`: a DST day is 23 or 25 hours
+ * long, and adding a day to the *fields* is what keeps both ends on their own
+ * day's start. Both ends go through the one function, so this day's end is the
+ * next day's start even where local midnight does not exist (see
+ * `localDayStart`'s shift-forward rule) — no gap, no overlap.
  *
  * `zone` must already be resolvable (`resolvableZoneOrDefault`), the contract
- * `zonedTimeToUtc` documents.
+ * `localDayStart` documents.
  */
 function dayWindow(date: Date, zone: string): DayWindow {
   const nextDay = new Date(
@@ -597,8 +600,8 @@ function dayWindow(date: Date, zone: string): DayWindow {
 
   return {
     date: toDayKey(date),
-    start: zonedTimeToUtc(date, 0, 0, zone),
-    end: zonedTimeToUtc(nextDay, 0, 0, zone),
+    start: localDayStart(date, zone),
+    end: localDayStart(nextDay, zone),
   };
 }
 

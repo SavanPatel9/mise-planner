@@ -12,13 +12,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const db = vi.hoisted(() => ({
   findUnique: vi.fn(),
   update: vi.fn(),
-  // The detection write: `user.updateMany` outside any transaction.
+  // The zone writes' `user.updateMany` — the detection write and the explicit
+  // save's zone-changed probe. Reached through the transaction double below,
+  // never on the outer client.
   updateMany: vi.fn(),
   // The day rollover's claim on the user row, which every authenticated
   // request carries (`middleware/rollover.ts`). Reached only through the
-  // transaction double below, so it never aliases the detection write. Armed
-  // to "already rolled over today", so it touches nothing.
+  // transaction double below, which tells it from the zone writes by its
+  // `where`. Armed to "already rolled over today", so it touches nothing.
   claimDay: vi.fn(),
+  // The rollover re-anchor a changed zone issues (`reanchorRolloverToZone`).
+  reanchor: vi.fn(),
   transaction: vi.fn(),
 }));
 
@@ -100,9 +104,17 @@ interface UpdateArgs {
   select: Select;
 }
 
-/** The conditional detection write: no `select`, and no source in the `data`. */
+/**
+ * The conditional zone writes: no `select`, and no source in the `data`. The
+ * detection write carries the source in its `where`; the explicit save's
+ * zone-changed probe does not.
+ */
 interface UpdateManyArgs {
-  where: { id: string; timezoneSource: TimezoneSource };
+  where: {
+    id: string;
+    timezoneSource?: TimezoneSource;
+    timezone: { not: string };
+  };
   data: { timezone: string };
 }
 
@@ -114,6 +126,8 @@ interface UpdateManyArgs {
 const reads: FindArgs[] = [];
 const writes: UpdateArgs[] = [];
 const detections: UpdateManyArgs[] = [];
+/** The explicit save's zone-changed probes, kept apart from the detections. */
+const zoneChanges: UpdateManyArgs[] = [];
 
 function rowOf(id: string): UserRow | undefined {
   return users.find((user) => user.id === id);
@@ -168,11 +182,19 @@ function updateDouble(args: UpdateArgs): Promise<Settings> {
  * `DETECTED`" is a property of the statement rather than of this double.
  */
 function updateManyDouble(args: UpdateManyArgs): Promise<{ count: number }> {
-  detections.push(args);
+  (args.where.timezoneSource === undefined ? zoneChanges : detections).push(
+    args,
+  );
   const row = rowOf(args.where.id);
-  if (row === undefined || row.timezoneSource !== args.where.timezoneSource) {
-    // No row matched: either there is none, or the one there has already been
-    // claimed by an explicit choice. Prisma reports both as a count of 0.
+  if (
+    row === undefined ||
+    (args.where.timezoneSource !== undefined &&
+      row.timezoneSource !== args.where.timezoneSource) ||
+    row.timezone === args.where.timezone.not
+  ) {
+    // No row matched: there is none, the one there has already been claimed
+    // by an explicit choice, or it already holds this zone. Prisma reports
+    // all three as a count of 0.
     return Promise.resolve({ count: 0 });
   }
 
@@ -182,15 +204,22 @@ function updateManyDouble(args: UpdateManyArgs): Promise<{ count: number }> {
 }
 
 /**
- * The rollover's transaction: the house `(run) => run(tx)` shape. Its zone read
- * is answered from the same fake table, so a zone stored through the endpoint
- * is the zone the next request's rollover measures its day in.
+ * The one transaction double, shared by the rollover and the zone writes: the
+ * house `(run) => run(tx)` shape. The rollover's zone read is answered from the
+ * same fake table, so a zone stored through the endpoint is the zone the next
+ * request's rollover measures its day in. `user.updateMany` carries three
+ * different statements, told apart by their `where` the way Postgres would be
+ * indifferent to: the rollover's claim (`AND`), the re-anchor
+ * (`lastRolloverOn`), and the zone writes (`timezone`).
  */
 function runInTransaction<T>(
   run: (tx: {
     user: {
       findUnique: (args: FindArgs) => Promise<{ timezone: string } | null>;
-      updateMany: (args: unknown) => Promise<{ count: number }>;
+      update: (args: UpdateArgs) => Promise<Settings>;
+      updateMany: (args: {
+        where: Record<string, unknown>;
+      }) => Promise<{ count: number }>;
     };
     task: { updateMany: (args: unknown) => Promise<{ count: number }> };
   }) => Promise<T>,
@@ -204,7 +233,17 @@ function runInTransaction<T>(
           row === undefined ? null : { timezone: row.timezone },
         );
       },
-      updateMany: (args) => db.claimDay(args) as Promise<{ count: number }>,
+      update: (args) => db.update(args) as Promise<Settings>,
+      updateMany: (args) => {
+        const statement =
+          "AND" in args.where
+            ? db.claimDay
+            : "lastRolloverOn" in args.where
+              ? db.reanchor
+              : db.updateMany;
+
+        return statement(args) as Promise<{ count: number }>;
+      },
     },
     task: {
       updateMany: () => Promise.resolve({ count: 0 }),
@@ -217,8 +256,10 @@ function expectNoSettingsStatement(): void {
   expect(reads).toHaveLength(0);
   expect(writes).toHaveLength(0);
   expect(detections).toHaveLength(0);
+  expect(zoneChanges).toHaveLength(0);
   expect(db.update).not.toHaveBeenCalled();
   expect(db.updateMany).not.toHaveBeenCalled();
+  expect(db.reanchor).not.toHaveBeenCalled();
 }
 
 /** Set while the Google strategy double is installed; see `afterEach`. */
@@ -313,12 +354,14 @@ describe("the settings router", () => {
     reads.length = 0;
     writes.length = 0;
     detections.length = 0;
+    zoneChanges.length = 0;
 
     for (const spy of [
       db.findUnique,
       db.update,
       db.updateMany,
       db.claimDay,
+      db.reanchor,
       db.transaction,
     ]) {
       spy.mockReset();
@@ -330,6 +373,7 @@ describe("the settings router", () => {
     // Today's rollover is already done, so it claims nothing and defers
     // nothing. `services/rollover.test.ts` owns the other branch.
     db.claimDay.mockResolvedValue({ count: 0 });
+    db.reanchor.mockResolvedValue({ count: 0 });
     db.transaction.mockImplementation(runInTransaction);
   });
 
@@ -673,7 +717,13 @@ describe("the settings router", () => {
   describe("the detection write", () => {
     /** The statement the endpoint must issue, exactly and only. */
     const DETECTION_STATEMENT = {
-      where: { id: USER_ID, timezoneSource: "DETECTED" },
+      where: {
+        id: USER_ID,
+        timezoneSource: "DETECTED",
+        // Only a row the write would change: the count then says whether the
+        // zone moved, which is what the rollover re-anchor hangs on.
+        timezone: { not: "America/Chicago" },
+      },
       data: { timezone: "America/Chicago" },
     };
 
@@ -776,7 +826,11 @@ describe("the settings router", () => {
       expect(detections[0]?.where).toEqual({
         id: USER_ID,
         timezoneSource: "DETECTED",
+        timezone: { not: "America/Chicago" },
       });
+      // Nothing was written, so there is no new zone to re-anchor the
+      // rollover date to.
+      expect(db.reanchor).not.toHaveBeenCalled();
       expect(rowOf(USER_ID)).toMatchObject({
         timezone: "Asia/Tokyo",
         timezoneSource: "EXPLICIT",
@@ -1099,20 +1153,78 @@ describe("the settings router", () => {
       // The project rule, asserted as a rule rather than per statement: no
       // statement this endpoint issues is unscoped, and none names a user the
       // client chose.
-      const scopes = [...reads, ...writes, ...detections].map(
-        (args) => args.where.id,
+      const reanchors = db.reanchor.mock.calls.map(
+        ([args]) => args as { where: { id: string } },
       );
-      // Two reads, one explicit write, one detection write — neither PATCH
-      // re-reads.
-      expect(scopes).toHaveLength(4);
+      const scopes = [
+        ...reads,
+        ...writes,
+        ...detections,
+        ...zoneChanges,
+        ...reanchors,
+      ].map((args) => args.where.id);
+      // Two reads; the detection write; the explicit save's zone-changed probe
+      // and its write; and one rollover re-anchor for each of the two writes
+      // that moved the zone — neither PATCH re-reads.
+      expect(scopes).toHaveLength(7);
       expect(new Set(scopes)).toEqual(new Set([USER_ID]));
       // And the detection write carries its condition as well as the id: the
       // scoping is the `id`, the semantics are the `timezoneSource`, and
       // dropping either one is a different statement.
       expect(detections.map((args) => Object.keys(args.where).sort())).toEqual([
-        ["id", "timezoneSource"],
+        ["id", "timezone", "timezoneSource"],
       ]);
       expect(detections[0]?.where.timezoneSource).toBe("DETECTED");
+    });
+  });
+
+  // F12: a write that moves the zone re-anchors the rollover date in its own
+  // transaction; `services/rollover.test.ts` owns what the re-anchor does.
+  describe("the rollover re-anchor", () => {
+    const anchorOf = (): { where: Record<string, unknown>; data: unknown } =>
+      db.reanchor.mock.calls[0]?.[0] as {
+        where: Record<string, unknown>;
+        data: unknown;
+      };
+
+    it.each([
+      ["an explicit save", "/api/settings"],
+      ["a detection write", "/api/settings/detected"],
+    ])(
+      "follows %s that moves the zone, scoped to the user",
+      async (_, path) => {
+        const { app, cookie } = await signedInApp();
+        const transactionsBefore = db.transaction.mock.calls.length;
+
+        await request(app)
+          .patch(path)
+          .set("Cookie", cookie)
+          .send({ timezone: "Asia/Tokyo" });
+
+        expect(db.reanchor).toHaveBeenCalledTimes(1);
+        expect(anchorOf().where["id"]).toBe(USER_ID);
+        expect(Object.keys(anchorOf().where).sort()).toEqual([
+          "id",
+          "lastRolloverOn",
+        ]);
+        // The request's rollover, then the write and its re-anchor together.
+        expect(db.transaction.mock.calls.length - transactionsBefore).toBe(2);
+      },
+    );
+
+    it.each([
+      ["an explicit save", "/api/settings"],
+      ["a detection write", "/api/settings/detected"],
+    ])("does not follow %s of the zone already stored", async (_, path) => {
+      const { app, cookie } = await signedInApp();
+
+      // The fixture user is on `UTC`.
+      await request(app)
+        .patch(path)
+        .set("Cookie", cookie)
+        .send({ timezone: "UTC" });
+
+      expect(db.reanchor).not.toHaveBeenCalled();
     });
   });
 

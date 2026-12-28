@@ -31,8 +31,9 @@ export interface CreateAppOptions {
  * tests can inject a session store and avoid a database connection.
  *
  * Registration order is execution order: the rate limits → parsers → session →
- * health → Passport → the pre-auth TTL → the auth router → `requireAuth` → the
- * day rollover → gated routers → the path-less 404 → the error handler (last).
+ * health → Passport → the pre-auth TTL → the auth router → `requireAuth` →
+ * gated routers, each behind the day rollover → the path-less 404 → the error
+ * handler (last).
  */
 export function createApp(options: CreateAppOptions = {}) {
   const app = express();
@@ -94,24 +95,32 @@ export function createApp(options: CreateAppOptions = {}) {
   // "not signed in" from "gate refused you".
   app.use("/api", requireAuth);
 
-  // Directly below the gate, so every authenticated request carries the day's
-  // rollover and the handlers below see post-rollover `deferCount`s. A sibling
-  // of `requireAuth` rather than part of it: authorization stays one thing.
-  app.use("/api", rollover);
+  // Every router below the gate is mounted through this, and through nothing
+  // else: it puts the day's rollover in front of the router on the router's
+  // own path, so the handlers see post-rollover `deferCount`s and a router
+  // added here cannot be mounted without it. On the router's path rather than
+  // on `/api`, because a request for a path no router owns is on its way to
+  // the 404 below and has no business opening the rollover's transaction. A
+  // sibling of `requireAuth` rather than part of it: authorization stays one
+  // thing. (`app.test.ts` walks every gated path and fails for one that does
+  // not roll over.)
+  const mountGated = (path: string, router: express.Router): void => {
+    app.use(path, rollover, router);
+  };
 
-  app.use("/api/tasks", tasksRouter);
-  app.use("/api/sessions", sessionsRouter);
-  app.use("/api/settings", settingsRouter);
+  mountGated("/api/tasks", tasksRouter);
+  mountGated("/api/sessions", sessionsRouter);
+  mountGated("/api/settings", settingsRouter);
   // A factory call like the auth router's, because it carries a rate limiter of
   // its own: each app gets its own parse budget, keyed by user id below the
   // gate rather than by address.
-  app.use("/api/dump", createDumpRouter());
+  mountGated("/api/dump", createDumpRouter());
   // Same reason as the dump router: `POST /today` carries its own per-user
   // rate limiter.
-  app.use("/api/plan", createPlanRouter());
+  mountGated("/api/plan", createPlanRouter());
   // Not a factory and no limiter of its own: a read, metered by the general
   // `/api` budget above — see `routes/summary.ts`.
-  app.use("/api/summary", summaryRouter);
+  mountGated("/api/summary", summaryRouter);
 
   app.use(notFound);
   app.use(errorHandler);

@@ -265,6 +265,79 @@ export function applyTimeInput(
   return date.toISOString();
 }
 
+/** Midnight, as a time input reads it. */
+const MIDNIGHT_INPUT = "00:00";
+
+/** Whether two instants fall on different local calendar dates. */
+function onDifferentLocalDates(a: number, b: number): boolean {
+  return new Date(a).toDateString() !== new Date(b).toDateString();
+}
+
+/**
+ * The two instants a block's time form stands for when it is saved: the
+ * block's own times, with whichever input the user changed applied.
+ *
+ * - **An input left as it was seeded is not a new time.** Its instant goes back
+ *   exactly as it came — seconds, date and all — so saving a block untouched
+ *   sends precisely the instants it was given. Rebuilding an untouched end from
+ *   its `HH:mm` on the start's date is what used to invert a block that crosses
+ *   midnight.
+ * - **An edited start** lands on the start's own local date.
+ * - **An edited end** is read as the first time that clock reading comes
+ *   round *on the start's date*. When that is not after the start, it means
+ *   the next day in exactly two cases: the block already crossed midnight (the
+ *   user is moving an end that was already tomorrow), or the time is `00:00`
+ *   (the midnight that closes the start's day — the one next-day instant a
+ *   plan's day can hold, since the server bounds a block to `[00:00, 24:00]`).
+ *   In every other case it is left where it is — earlier than the start — for
+ *   `validateBlockTimes` to refuse, because "ends before it starts" on an
+ *   ordinary block is far more likely a slip than a wish to run overnight.
+ *
+ * A value `applyTimeInput` cannot read becomes `""`, which
+ * `validateBlockTimes` files against its field.
+ */
+export function resolveEditedTimes(
+  block: { scheduledStart: string; scheduledEnd: string },
+  startValue: string,
+  endValue: string,
+): { scheduledStart: string; scheduledEnd: string } {
+  const scheduledStart =
+    startValue === toTimeInputValue(block.scheduledStart)
+      ? block.scheduledStart
+      : (applyTimeInput(block.scheduledStart, startValue) ?? "");
+
+  if (endValue === toTimeInputValue(block.scheduledEnd)) {
+    return { scheduledStart, scheduledEnd: block.scheduledEnd };
+  }
+
+  const start = instant(scheduledStart);
+  const sameDay = applyTimeInput(
+    start === null ? block.scheduledStart : scheduledStart,
+    endValue,
+  );
+  const end = sameDay === null ? null : instant(sameDay);
+  if (sameDay === null || end === null || start === null || end > start) {
+    return { scheduledStart, scheduledEnd: sameDay ?? "" };
+  }
+
+  const originalStart = instant(block.scheduledStart);
+  const originalEnd = instant(block.scheduledEnd);
+  const crossedMidnight =
+    originalStart !== null &&
+    originalEnd !== null &&
+    originalEnd > originalStart &&
+    onDifferentLocalDates(originalStart, originalEnd);
+  if (!crossedMidnight && endValue !== MIDNIGHT_INPUT) {
+    return { scheduledStart, scheduledEnd: sameDay };
+  }
+
+  // The same clock reading a calendar day on. `setDate`, not `+24h`, so a DST
+  // change overnight still lands on the time that was typed.
+  const nextDay = new Date(end);
+  nextDay.setDate(nextDay.getDate() + 1);
+  return { scheduledStart, scheduledEnd: nextDay.toISOString() };
+}
+
 /**
  * Browser-locale rendering of a block's slot; the wire format is ISO, not for
  * eyes. `formatRange` rather than two `format` calls so the shared half says

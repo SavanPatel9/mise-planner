@@ -627,9 +627,7 @@ describe("rolloverIfNeeded", () => {
       // Resolves rather than throwing: the caller is a middleware that must
       // not fail the request over bookkeeping, and the session is about to be
       // useless anyway.
-      await expect(
-        rolloverIfNeeded(USER_ID, NOW, client),
-      ).resolves.toBeUndefined();
+      await expect(rolloverIfNeeded(USER_ID, NOW, client)).resolves.toBe(false);
 
       expect(reads).toHaveLength(1);
       // No zone to measure a day in means no day to claim — and with no claim,
@@ -1398,9 +1396,7 @@ describe("rolloverIfNeeded", () => {
           ),
       };
 
-      await expect(
-        rolloverIfNeeded(USER_ID, NOW, client),
-      ).resolves.toBeUndefined();
+      await expect(rolloverIfNeeded(USER_ID, NOW, client)).resolves.toBe(true);
 
       // The gated stamp matched nothing, so nothing after it ran: the user's
       // end stands, and the rollover itself still went through.
@@ -1572,6 +1568,332 @@ describe("rolloverIfNeeded", () => {
       // second line about a condition the first already reported.
       expect(sessionById(h, "late").endedAt).toEqual(DAY_START);
       expect(errorSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("what the caller is told", () => {
+    it("resolves true for the request that won the claim", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"));
+
+      await expect(rolloverIfNeeded(USER_ID, NOW, h.client)).resolves.toBe(
+        true,
+      );
+    });
+
+    it("resolves false when the day was already claimed", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(TODAY);
+
+      await expect(rolloverIfNeeded(USER_ID, NOW, h.client)).resolves.toBe(
+        false,
+      );
+    });
+  });
+
+  // F12: the claim matches whenever `lastRolloverOn` is behind the local day,
+  // so a zone change that moved the local day forward re-opened a day already
+  // counted. Driven through the real settings writers over the harness's own
+  // user row, so the rule is tested where it is applied.
+  describe("a timezone change", () => {
+    type SettingsModule = typeof import("./settings.js");
+    type SettingsClient = NonNullable<
+      Parameters<SettingsModule["updateSettings"]>[2]
+    >;
+    type Source = "DETECTED" | "EXPLICIT";
+
+    interface ReanchorWhere {
+      id: string;
+      lastRolloverOn: { lt: Date };
+    }
+
+    interface ZoneWhere {
+      id: string;
+      timezone: { not: string };
+      timezoneSource?: Source;
+    }
+
+    /**
+     * A settings client over the harness's user row, so a zone written here
+     * is the zone the next `rolloverIfNeeded` reads, and a re-anchor moves the
+     * very date its claim compares against. Each `where` is evaluated against
+     * the row, as the harness does for the claim.
+     */
+    function settingsOver(h: Harness, source: Source = "EXPLICIT") {
+      const state = { source };
+      const reanchors: { where: ReanchorWhere; tx: unknown }[] = [];
+      const zoneWrites: { where: ZoneWhere; tx: unknown }[] = [];
+      let transactions = 0;
+
+      const settingsRow = () => ({
+        timezone: h.user.timezone,
+        timezoneSource: state.source,
+      });
+
+      const client: SettingsClient = {
+        user: {
+          findUnique: () => Promise.resolve(settingsRow()),
+          update: () => Promise.reject(new Error("write outside transaction")),
+        },
+        $transaction: (run) => {
+          transactions += 1;
+
+          const tx: Parameters<typeof run>[0] = {
+            user: {
+              update: ({ data }) => {
+                if ("timezone" in data) {
+                  h.user.timezone = data.timezone;
+                }
+                state.source = data.timezoneSource;
+
+                return Promise.resolve(settingsRow());
+              },
+              updateMany: (args: {
+                where: ReanchorWhere | ZoneWhere;
+                data: { lastRolloverOn?: Date; timezone?: string };
+              }) => {
+                if (args.where.id !== h.user.id) {
+                  return Promise.resolve({ count: 0 });
+                }
+
+                if ("lastRolloverOn" in args.where) {
+                  reanchors.push({ where: args.where, tx });
+                  const stored = h.user.lastRolloverOn;
+                  if (
+                    stored === null ||
+                    stored.getTime() >= args.where.lastRolloverOn.lt.getTime()
+                  ) {
+                    return Promise.resolve({ count: 0 });
+                  }
+                  h.user.lastRolloverOn = args.data.lastRolloverOn ?? stored;
+
+                  return Promise.resolve({ count: 1 });
+                }
+
+                zoneWrites.push({ where: args.where, tx });
+                if (
+                  h.user.timezone === args.where.timezone.not ||
+                  (args.where.timezoneSource !== undefined &&
+                    args.where.timezoneSource !== state.source)
+                ) {
+                  return Promise.resolve({ count: 0 });
+                }
+                h.user.timezone = args.data.timezone ?? h.user.timezone;
+
+                return Promise.resolve({ count: 1 });
+              },
+            },
+          };
+
+          return run(tx);
+        },
+      };
+
+      return {
+        client,
+        reanchors,
+        zoneWrites,
+        transactions: () => transactions,
+      };
+    }
+
+    async function load() {
+      const rollover = await loadRollover();
+      const settings = await import("./settings.js");
+
+      return { ...rollover, ...settings };
+    }
+
+    /** 23:00 on the 11th in Chicago; already 14:00 on the 12th in Tokyo. */
+    const LATE_EVENING = new Date("2026-11-12T05:00:00.000Z");
+    const A_MINUTE_LATER = new Date("2026-11-12T05:01:00.000Z");
+    /** 01:00 on the 13th in Tokyo — the following real day there. */
+    const NEXT_TOKYO_DAY = new Date("2026-11-12T16:00:00.000Z");
+
+    const deferCount = (h: Harness): number =>
+      taskById(h.tasks, "task-todo").deferCount;
+
+    it("does not increment again when the zone moves east after today's rollover", async () => {
+      const { rolloverIfNeeded, updateSettings } = await load();
+      const h = harness(day("2026-11-10"), "America/Chicago", {
+        // Open, and far enough past its planned end to be closed by any
+        // rollover that ran: a re-run of the close would end it.
+        sessions: [
+          {
+            id: "evening",
+            userId: USER_ID,
+            plannedMin: 30,
+            startedAt: new Date("2026-11-12T00:15:00.000Z"),
+            endedAt: null,
+          },
+        ],
+        segments: [
+          {
+            id: "evening-open",
+            sessionId: "evening",
+            startedAt: new Date("2026-11-12T00:15:00.000Z"),
+            endedAt: null,
+          },
+        ],
+      });
+      const s = settingsOver(h);
+
+      await rolloverIfNeeded(USER_ID, LATE_EVENING, h.client);
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-11"));
+      expect(deferCount(h)).toBe(1);
+      const closeStatements = h.sessionStatements.length;
+
+      await updateSettings(
+        USER_ID,
+        { timezone: "Asia/Tokyo" },
+        s.client,
+        LATE_EVENING,
+      );
+
+      // The new zone's day counts as rolled, in the write's own transaction.
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-12"));
+      expect(s.transactions()).toBe(1);
+      expect(s.reanchors).toHaveLength(1);
+      expect(s.reanchors[0]?.tx).toBe(s.zoneWrites[0]?.tx);
+      expect(s.reanchors[0]?.where.id).toBe(USER_ID);
+
+      await expect(
+        rolloverIfNeeded(USER_ID, A_MINUTE_LATER, h.client),
+      ).resolves.toBe(false);
+
+      expect(deferCount(h)).toBe(1);
+      expect(h.defers).toHaveLength(1);
+      // No stale-session close re-run either: the session opened this evening
+      // is still running.
+      expect(h.sessionStatements).toHaveLength(closeStatements);
+      expect(h.sessions[0]?.endedAt).toBeNull();
+    });
+
+    it("rolls the following real day exactly once", async () => {
+      const { rolloverIfNeeded, updateSettings } = await load();
+      const h = harness(day("2026-11-10"), "America/Chicago");
+      const s = settingsOver(h);
+
+      await rolloverIfNeeded(USER_ID, LATE_EVENING, h.client);
+      await updateSettings(
+        USER_ID,
+        { timezone: "Asia/Tokyo" },
+        s.client,
+        LATE_EVENING,
+      );
+      await rolloverIfNeeded(USER_ID, A_MINUTE_LATER, h.client);
+
+      await expect(
+        rolloverIfNeeded(USER_ID, NEXT_TOKYO_DAY, h.client),
+      ).resolves.toBe(true);
+      await expect(
+        rolloverIfNeeded(USER_ID, NEXT_TOKYO_DAY, h.client),
+      ).resolves.toBe(false);
+
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-13"));
+      expect(deferCount(h)).toBe(2);
+    });
+
+    it("re-anchors on a detected zone that moved, the same way", async () => {
+      const { rolloverIfNeeded, applyDetectedTimezone } = await load();
+      const h = harness(day("2026-11-10"), "America/Chicago");
+      const s = settingsOver(h, "DETECTED");
+
+      await rolloverIfNeeded(USER_ID, LATE_EVENING, h.client);
+      await applyDetectedTimezone(
+        USER_ID,
+        { timezone: "Asia/Tokyo" },
+        s.client,
+        LATE_EVENING,
+      );
+
+      expect(h.user.timezone).toBe("Asia/Tokyo");
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-12"));
+      expect(s.reanchors[0]?.tx).toBe(s.zoneWrites[0]?.tx);
+
+      await rolloverIfNeeded(USER_ID, A_MINUTE_LATER, h.client);
+      expect(deferCount(h)).toBe(1);
+    });
+
+    it("leaves the date alone when detection is refused by an explicit choice", async () => {
+      const { applyDetectedTimezone } = await load();
+      const h = harness(day("2026-11-11"), "America/Chicago");
+      const s = settingsOver(h, "EXPLICIT");
+
+      await applyDetectedTimezone(
+        USER_ID,
+        { timezone: "Asia/Tokyo" },
+        s.client,
+        LATE_EVENING,
+      );
+
+      // The zone was not written, so there is no new zone to anchor to.
+      expect(h.user.timezone).toBe("America/Chicago");
+      expect(s.reanchors).toHaveLength(0);
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-11"));
+    });
+
+    it("never moves the date backwards on a move west", async () => {
+      const { rolloverIfNeeded, updateSettings } = await load();
+      const h = harness(day("2026-11-11"), "Asia/Tokyo");
+      const s = settingsOver(h);
+
+      await rolloverIfNeeded(USER_ID, LATE_EVENING, h.client);
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-12"));
+
+      // Chicago is still on the 11th at this instant.
+      await updateSettings(
+        USER_ID,
+        { timezone: "America/Chicago" },
+        s.client,
+        LATE_EVENING,
+      );
+
+      expect(h.user.timezone).toBe("America/Chicago");
+      expect(s.reanchors[0]?.where.lastRolloverOn.lt).toEqual(
+        day("2026-11-11"),
+      );
+      expect(h.user.lastRolloverOn).toEqual(day("2026-11-12"));
+    });
+
+    it.each(["updateSettings", "applyDetectedTimezone"] as const)(
+      "does not touch the date when %s writes the zone already stored",
+      async (writer) => {
+        const settings = await load();
+        // Behind today on purpose: a re-anchor here would swallow a rollover
+        // that has not happened yet.
+        const h = harness(day("2026-11-09"), "America/Chicago");
+        const s = settingsOver(h, "DETECTED");
+
+        await settings[writer](
+          USER_ID,
+          { timezone: "America/Chicago" },
+          s.client,
+          LATE_EVENING,
+        );
+
+        expect(s.reanchors).toHaveLength(0);
+        expect(h.user.lastRolloverOn).toEqual(day("2026-11-09"));
+      },
+    );
+
+    it("leaves a user who has never rolled to their first rollover", async () => {
+      const { rolloverIfNeeded, updateSettings } = await load();
+      const h = harness(null, "America/Chicago");
+      const s = settingsOver(h);
+
+      await updateSettings(
+        USER_ID,
+        { timezone: "Asia/Tokyo" },
+        s.client,
+        LATE_EVENING,
+      );
+
+      expect(h.user.lastRolloverOn).toBeNull();
+      await expect(
+        rolloverIfNeeded(USER_ID, A_MINUTE_LATER, h.client),
+      ).resolves.toBe(true);
+      expect(deferCount(h)).toBe(1);
     });
   });
 });

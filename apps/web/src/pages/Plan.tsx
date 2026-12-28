@@ -96,6 +96,32 @@ function mutationErrorCopy(
   return fallback;
 }
 
+/** The two fields a block's time form has an error slot for. */
+const BLOCK_TIME_FIELDS = ["scheduledStart", "scheduledEnd"] as const;
+
+/**
+ * The per-field messages of a refused time save, when the refusal names the
+ * time fields — the server's "outside the plan's day" 400 does. `null` for
+ * every other failure, which has no input to be shown against and goes to the
+ * screen's error line instead. Only the two fields the form can show are
+ * taken: a message keyed to anything else would be set and never rendered.
+ */
+function blockTimeFieldErrors(error: unknown): Record<string, string> | null {
+  if (!(error instanceof ApiRequestError) || error.status !== 400) {
+    return null;
+  }
+
+  const fields: Record<string, string> = {};
+  for (const key of BLOCK_TIME_FIELDS) {
+    const message = error.body.fields?.[key];
+    if (message !== undefined) {
+      fields[key] = message;
+    }
+  }
+
+  return Object.keys(fields).length === 0 ? null : fields;
+}
+
 /**
  * How long a session on this block should be planned for: the block's own
  * length in whole minutes, clamped to what a session may be. A block the
@@ -302,6 +328,22 @@ export function Plan({ onSessionStarted, onGoToFocus }: PlanProps) {
         // `block` is the card as it stood before the optimistic write: putting
         // it back is the whole rollback.
         replaceBlock(block);
+
+        // A refusal about the times themselves is said against the inputs,
+        // in the server's own words, and the card keeps what was typed (it
+        // does not re-seed while it has an error to show) so the fix is an
+        // edit rather than a retype. Set in the same update as the rollback
+        // above, which is what the card relies on. "Try again" would be the
+        // wrong advice: the same times would be refused again.
+        const fields = blockTimeFieldErrors(error);
+        if (fields !== null) {
+          setBlockFieldErrors((current) => ({
+            ...current,
+            [block.id]: fields,
+          }));
+          return;
+        }
+
         setMutationError(mutationErrorCopy(error, RATE_LIMITED, SAVE_FAILED));
       })
       .finally(() => {

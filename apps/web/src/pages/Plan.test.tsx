@@ -887,6 +887,179 @@ describe("Plan block time edits", () => {
     expect(saveButton()).toBeEnabled();
   });
 
+  // F13: both edited times used to be put on the start's date, so a block
+  // crossing midnight came back with its end 23-odd hours before its start.
+  it("sends a cross-midnight block's own instants when it is saved unchanged", async () => {
+    const overnight = block({
+      scheduledStart: at(23, 30),
+      // 00:30 the next morning.
+      scheduledEnd: at(24, 30),
+    });
+    route({
+      [READ_PLAN]: ok(plan({ blocks: [overnight] })),
+      [blockKey("b1")]: ok(overnight),
+    });
+
+    renderPlan();
+    await waitForPlan();
+    expect(timeInput(endLabel("Write spec"))).toHaveValue("00:30");
+
+    fireEvent.click(saveButton());
+
+    await waitFor(() => {
+      expect(callsTo("PATCH", `${BLOCKS}/b1`)).toHaveLength(1);
+    });
+    expect(sentBody("PATCH", `${BLOCKS}/b1`)).toEqual({
+      scheduledStart: overnight.scheduledStart,
+      scheduledEnd: overnight.scheduledEnd,
+    });
+    expect(screen.queryByText(END_BEFORE_START)).not.toBeInTheDocument();
+  });
+
+  describe("a save the server refuses as outside the plan's day", () => {
+    const OUTSIDE_DAY = "Block times must fall on the plan's day";
+    const refusal = (fields: Record<string, string>) =>
+      json(400, { error: OUTSIDE_DAY, fields });
+
+    it.each([
+      ["an open block", block()],
+      ["a closed block", block({ status: "DONE" })],
+    ])(
+      "shows the server's message against the input and keeps what was typed (%s)",
+      async (_, target) => {
+        route({
+          [READ_PLAN]: ok(plan({ blocks: [target] })),
+          [blockKey("b1")]: refusal({ scheduledEnd: OUTSIDE_DAY }),
+        });
+
+        renderPlan();
+        await waitForPlan();
+
+        fireEvent.change(timeInput(startLabel("Write spec")), {
+          target: { value: "22:15" },
+        });
+        fireEvent.change(timeInput(endLabel("Write spec")), {
+          target: { value: "23:45" },
+        });
+        fireEvent.click(saveButton());
+
+        expect(await screen.findByText(OUTSIDE_DAY)).toBeInTheDocument();
+        // Against the field the server named, and only that one.
+        expect(timeInput(endLabel("Write spec"))).toHaveAttribute(
+          "aria-invalid",
+          "true",
+        );
+        expect(timeInput(endLabel("Write spec"))).toHaveAccessibleDescription(
+          OUTSIDE_DAY,
+        );
+        expect(timeInput(startLabel("Write spec"))).toHaveAttribute(
+          "aria-invalid",
+          "false",
+        );
+        // What was typed is still there to be corrected…
+        expect(timeInput(startLabel("Write spec"))).toHaveValue("22:15");
+        expect(timeInput(endLabel("Write spec"))).toHaveValue("23:45");
+        // …while the card's own slot is back on the stored times.
+        expect(card("Write spec").getByText(/10:00/)).toBeInTheDocument();
+        // Not "try again": the same times would be refused again.
+        expect(screen.queryByText(SAVE_FAILED)).not.toBeInTheDocument();
+        expect(screen.getAllByText(OUTSIDE_DAY)).toHaveLength(1);
+        await waitFor(() => {
+          expect(saveButton()).toBeEnabled();
+        });
+      },
+    );
+
+    it("names both inputs when the server names both", async () => {
+      route({
+        [READ_PLAN]: ok(plan()),
+        [blockKey("b1")]: refusal({
+          scheduledStart: OUTSIDE_DAY,
+          scheduledEnd: OUTSIDE_DAY,
+        }),
+      });
+
+      renderPlan();
+      await waitForPlan();
+
+      fireEvent.change(timeInput(endLabel("Write spec")), {
+        target: { value: "11:00" },
+      });
+      fireEvent.click(saveButton());
+
+      expect(await screen.findAllByText(OUTSIDE_DAY)).toHaveLength(2);
+      expect(timeInput(startLabel("Write spec"))).toHaveAttribute(
+        "aria-invalid",
+        "true",
+      );
+      expect(screen.queryByText(SAVE_FAILED)).not.toBeInTheDocument();
+    });
+
+    it("clears the message and takes the server's times once a corrected save lands", async () => {
+      let attempts = 0;
+      const moved = block({ scheduledStart: at(11), scheduledEnd: at(12) });
+      route({
+        [READ_PLAN]: ok(plan()),
+        [blockKey("b1")]: () => {
+          attempts += 1;
+
+          return attempts === 1
+            ? refusal({ scheduledEnd: OUTSIDE_DAY })()
+            : ok(moved)();
+        },
+      });
+
+      renderPlan();
+      await waitForPlan();
+
+      fireEvent.change(timeInput(endLabel("Write spec")), {
+        target: { value: "23:45" },
+      });
+      fireEvent.click(saveButton());
+      expect(await screen.findByText(OUTSIDE_DAY)).toBeInTheDocument();
+      await waitFor(() => {
+        expect(saveButton()).toBeEnabled();
+      });
+
+      fireEvent.change(timeInput(startLabel("Write spec")), {
+        target: { value: "11:00" },
+      });
+      fireEvent.change(timeInput(endLabel("Write spec")), {
+        target: { value: "12:00" },
+      });
+      fireEvent.click(saveButton());
+
+      await waitFor(() => {
+        expect(screen.queryByText(OUTSIDE_DAY)).not.toBeInTheDocument();
+      });
+      expect(sentBody("PATCH", `${BLOCKS}/b1`, 1)).toEqual({
+        scheduledStart: at(11),
+        scheduledEnd: at(12),
+      });
+      await waitFor(() => {
+        expect(timeInput(endLabel("Write spec"))).toHaveValue("12:00");
+      });
+    });
+
+    it("still says to try again for a 400 that names no time field", async () => {
+      route({
+        [READ_PLAN]: ok(plan()),
+        [blockKey("b1")]: json(400, { error: "Validation failed" }),
+      });
+
+      renderPlan();
+      await waitForPlan();
+
+      fireEvent.change(timeInput(endLabel("Write spec")), {
+        target: { value: "11:00" },
+      });
+      fireEvent.click(saveButton());
+
+      expect(await screen.findByText(SAVE_FAILED)).toBeInTheDocument();
+      expect(timeInput(endLabel("Write spec"))).toHaveValue("10:00");
+    });
+  });
+
   it("names the seconds-long wait when the limiter refuses a save", async () => {
     route({
       [READ_PLAN]: ok(plan()),

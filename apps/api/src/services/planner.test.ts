@@ -2209,10 +2209,81 @@ describe("updatePlanBlock", () => {
       await expect(rejection).rejects.toMatchObject({
         status: 400,
         message: "Block times must fall on the plan's day",
+        // Keyed by the wire field, as a failed parse is: the start is the end
+        // that fell before the day began, so it is the one named.
+        fields: { scheduledStart: "Block times must fall on the plan's day" },
       });
       // Caught before the write: nothing changed.
       expect(h.updateManys).toHaveLength(0);
       expect(h.blocks).toEqual([BLOCK]);
+    });
+
+    it("names the end when it is the end that runs past the plan's day", async () => {
+      const h = baseHarness();
+
+      // 23:30 → 00:30 the next morning in Chicago (UTC-6 in December).
+      const rejection = updatePlanBlock(
+        USER_ID,
+        "block-1",
+        {
+          scheduledStart: new Date("2026-12-08T05:30:00.000Z"),
+          scheduledEnd: new Date("2026-12-08T06:30:00.000Z"),
+        },
+        "America/Chicago",
+        h.client,
+      );
+
+      await expect(rejection).rejects.toMatchObject({
+        status: 400,
+        fields: { scheduledEnd: "Block times must fall on the plan's day" },
+      });
+      expect(h.updateManys).toHaveLength(0);
+    });
+
+    // F11: the plan day's edges come from the same shift-forward rule as the
+    // summary's. Santiago's 2026-09-06 begins at 04:00Z; an hour earlier is
+    // 23:00 on the 5th.
+    it("bounds a day with no local midnight at its first existing instant", async () => {
+      const onTheSixth = {
+        plans: [
+          {
+            id: "plan-1",
+            userId: USER_ID,
+            date: new Date("2026-09-06T00:00:00.000Z"),
+          },
+        ],
+      };
+      const inside = baseHarness(onTheSixth);
+      const outside = baseHarness(onTheSixth);
+
+      await expect(
+        updatePlanBlock(
+          USER_ID,
+          "block-1",
+          {
+            scheduledStart: new Date("2026-09-06T04:00:00.000Z"),
+            scheduledEnd: new Date("2026-09-06T04:30:00.000Z"),
+          },
+          "America/Santiago",
+          inside.client,
+        ),
+      ).resolves.toBeDefined();
+
+      await expect(
+        updatePlanBlock(
+          USER_ID,
+          "block-1",
+          {
+            scheduledStart: new Date("2026-09-06T03:30:00.000Z"),
+            scheduledEnd: new Date("2026-09-06T04:30:00.000Z"),
+          },
+          "America/Santiago",
+          outside.client,
+        ),
+      ).rejects.toMatchObject({
+        status: 400,
+        fields: { scheduledStart: "Block times must fall on the plan's day" },
+      });
     });
 
     it("still answers 404, not 400, for a foreign block even with out-of-day times", async () => {

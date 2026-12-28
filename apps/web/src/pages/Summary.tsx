@@ -1,6 +1,7 @@
 import type { DaySummaryDto, DaySummaryTaskDto } from "@mise/shared";
 import { useEffect, useId, useRef, useState } from "react";
 
+import { getSettings } from "../api/settings";
 import { getDaySummary } from "../api/summary";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
 import {
@@ -107,9 +108,15 @@ function barWidth(minutes: number, scale: number): string {
  * this screen writes anything.
  */
 export function Summary() {
-  // The day on screen. Starts on today, which is also the latest day there is
-  // anything to review.
-  const [date, setDate] = useState(todayKey);
+  // The zone "today" is measured in: the user's stored one, which is the zone
+  // the server cuts its days by — not the browser's, which names a different
+  // day whenever the two sit either side of a midnight. `undefined` until the
+  // settings read answers; `null` when it failed, which falls back to the
+  // browser's own day rather than leaving the screen with no day at all.
+  const [zone, setZone] = useState<string | null | undefined>(undefined);
+  // The day on screen. `null` only until the zone is known: it then starts on
+  // today, which is also the latest day there is anything to review.
+  const [date, setDate] = useState<string | null>(null);
   const [read, setRead] = useState<LoadState>({ status: "loading" });
   // A future-date clamp that lands back on the day already on screen — never
   // derived from `load`, which has nothing to say about a day that never
@@ -133,11 +140,12 @@ export function Summary() {
   const dateRef = useRef<HTMLInputElement>(null);
 
   // Read each render rather than held in state: a tab left open past midnight
-  // should let the user onto the day that has just become today.
-  const today = todayKey();
+  // should let the user onto the day that has just become today. Only the zone
+  // is held — the clock is read fresh.
+  const today = todayKey(new Date(), zone ?? undefined);
   // String comparison, which is what a zero-padded day key is for: the ordering
-  // is the calendar's.
-  const atToday = date >= today;
+  // is the calendar's. No day yet is no day to step forward from.
+  const atToday = date === null || date >= today;
   // What the screen shows: the settled read, but only while it still describes
   // the day on screen. Derived rather than reset to "loading" inside the fetch
   // effect, so a day change costs one render instead of a cascading two.
@@ -145,6 +153,30 @@ export function Summary() {
     read.status !== "loading" && read.date === date
       ? read
       : { status: "loading" };
+
+  // The stored zone, once. Both outcomes put a day on screen, in the request's
+  // own continuation rather than synchronously in the effect body
+  // (react-hooks/set-state-in-effect).
+  useEffect(() => {
+    let active = true;
+
+    void (async () => {
+      let stored: string | null;
+      try {
+        stored = (await getSettings()).timezone;
+      } catch {
+        stored = null;
+      }
+      if (active) {
+        setZone(stored);
+        setDate(todayKey(new Date(), stored ?? undefined));
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   /**
    * Move the picker onto `next`, and drop any settled read that already
@@ -174,6 +206,11 @@ export function Summary() {
   };
 
   useEffect(() => {
+    // No day until the zone has answered; the screen is loading meanwhile.
+    if (date === null) {
+      return;
+    }
+
     let active = true;
 
     void (async () => {
@@ -219,8 +256,12 @@ export function Summary() {
         <button
           type="button"
           onClick={() => {
-            goToDay(shiftDayKey(date, -1));
+            if (date !== null) {
+              goToDay(shiftDayKey(date, -1));
+            }
           }}
+          // Nothing to step from until the first day is known.
+          disabled={date === null}
           className={STEP_BUTTON_CLASSES}
         >
           {/* The glyph is for the eye; the name is the words beside it. */}
@@ -238,7 +279,8 @@ export function Summary() {
             ref={dateRef}
             id={dateId}
             type="date"
-            value={date}
+            value={date ?? ""}
+            disabled={date === null}
             // No lower bound: how far back the records go is not this screen's
             // to guess, and a day before them is simply an empty one.
             max={today}
@@ -280,6 +322,9 @@ export function Summary() {
         <button
           type="button"
           onClick={(event) => {
+            if (date === null) {
+              return;
+            }
             const next = shiftDayKey(date, 1);
             // Landing on today disables this very button, and the browser
             // answers a focused element going disabled by resetting focus to

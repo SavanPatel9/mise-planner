@@ -2,6 +2,10 @@
 // measured in (`services/rollover.ts` reads the same column). The only module
 // that writes `User.timezone` or `User.timezoneSource`.
 //
+// A write that *changes* the zone also re-anchors the rollover date, in the
+// same transaction (`reanchorRolloverToZone` — the rule, and the reason, live
+// in `services/rollover.ts`; this module only reports that the zone moved).
+//
 // Every statement is keyed by `id: userId`: for `User` that *is* the user
 // scope, which is why this module can use the unique-keyed `update` that
 // `services/tasks.ts` deliberately avoids — there, `id` alone would address a
@@ -17,6 +21,11 @@ import type {
   TimezoneSource,
   UpdateSettingsInput,
 } from "@mise/shared";
+
+import {
+  reanchorRolloverToZone,
+  type RolloverReanchorClient,
+} from "./rollover.js";
 
 /**
  * The source the settings-screen write records. That write is the user choosing
@@ -78,21 +87,52 @@ interface UpdateSettingsArgs {
  * the zone — the source is not written, so it stays `DETECTED` by not moving.
  */
 interface DetectTimezoneArgs {
-  where: { id: string; timezoneSource: typeof DETECTED };
+  where: {
+    id: string;
+    timezoneSource: typeof DETECTED;
+    timezone: { not: string };
+  };
   data: { timezone: string };
 }
 
 /**
- * The slice of the Prisma client used here, narrowed to the three statements
- * this module issues so a test can pass a double instead of a database. The
- * shared singleton is the default argument; nothing here constructs a client.
+ * The explicit save's first statement: the zone alone, and only where it
+ * differs from the one stored. Its count is how the save learns whether the
+ * zone actually moved — from the statement that moved it, rather than from a
+ * read a concurrent save could slip behind.
+ */
+interface ChangeTimezoneArgs {
+  where: { id: string; timezone: { not: string } };
+  data: { timezone: string };
+}
+
+/**
+ * The statements the two zone writes issue inside their transaction: their
+ * own, plus the one the rollover's re-anchor brings with it.
+ */
+export interface SettingsTransactionClient {
+  user: {
+    update: (args: UpdateSettingsArgs) => Promise<SettingsRow>;
+    updateMany: ((
+      args: DetectTimezoneArgs | ChangeTimezoneArgs,
+    ) => Promise<{ count: number }>) &
+      RolloverReanchorClient["user"]["updateMany"];
+  };
+}
+
+/**
+ * The slice of the Prisma client used here, narrowed to the statements this
+ * module issues so a test can pass a double instead of a database. The shared
+ * singleton is the default argument; nothing here constructs a client.
  */
 export interface SettingsClient {
   user: {
     findUnique: (args: FindSettingsArgs) => Promise<SettingsRow | null>;
     update: (args: UpdateSettingsArgs) => Promise<SettingsRow>;
-    updateMany: (args: DetectTimezoneArgs) => Promise<{ count: number }>;
   };
+  $transaction: <T>(
+    run: (tx: SettingsTransactionClient) => Promise<T>,
+  ) => Promise<T>;
 }
 
 /**
@@ -139,19 +179,39 @@ export async function getSettings(
  * Stores a zone the user chose and returns the settings as stored. The zone
  * itself is already validated by `routes/settings.schema.ts`; what this adds is
  * `timezoneSource`, which the client has no way to set.
+ *
+ * Three statements at most, one transaction. The conditional write comes
+ * first and matches only a row whose zone differs: a count of 1 is "the zone
+ * moved", which is what the rollover date has to be re-anchored for, and it
+ * holds the row's lock for the rest of the transaction so no other save can
+ * come between the change and its re-anchor. The unconditional `update` that
+ * follows is the write this function always made — it records the source
+ * (which may need to turn `EXPLICIT` even when the zone did not move), returns
+ * the stored row, and throws `P2025` for a row that is gone.
  */
 export async function updateSettings(
   userId: string,
   input: UpdateSettingsInput,
   client: SettingsClient = prisma,
+  now: Date = new Date(),
 ): Promise<Settings> {
-  const row = await client.user.update({
-    where: { id: userId },
-    data: { timezone: input.timezone, timezoneSource: EXPLICIT },
-    select: SETTINGS_SELECT,
-  });
+  return client.$transaction(async (tx) => {
+    const { count } = await tx.user.updateMany({
+      where: { id: userId, timezone: { not: input.timezone } },
+      data: { timezone: input.timezone },
+    });
+    if (count > 0) {
+      await reanchorRolloverToZone(tx, userId, input.timezone, now);
+    }
 
-  return toSettingsDto(row);
+    const row = await tx.user.update({
+      where: { id: userId },
+      data: { timezone: input.timezone, timezoneSource: EXPLICIT },
+      select: SETTINGS_SELECT,
+    });
+
+    return toSettingsDto(row);
+  });
 }
 
 /**
@@ -164,8 +224,10 @@ export async function updateSettings(
  * Nothing comes back. A count of 0 is the ordinary case for a user who has been
  * to settings, not a failure, and the source this stores is the source it
  * required, so there is nothing the caller could learn from the result that it
- * did not already send. Idempotent: re-running it with the same zone is a write
- * of the value already there.
+ * did not already send. Idempotent: re-running it with the same zone matches
+ * nothing — `timezone: { not }` keeps the statement to rows the write would
+ * actually change, so its count also says whether the zone moved, and the
+ * rollover date is re-anchored exactly then, in the same transaction.
  */
 /**
  * Hands the zone back to detection: the source returns to `DETECTED`, the zone
@@ -191,9 +253,19 @@ export async function applyDetectedTimezone(
   userId: string,
   input: DetectTimezoneInput,
   client: SettingsClient = prisma,
+  now: Date = new Date(),
 ): Promise<void> {
-  await client.user.updateMany({
-    where: { id: userId, timezoneSource: DETECTED },
-    data: { timezone: input.timezone },
+  await client.$transaction(async (tx) => {
+    const { count } = await tx.user.updateMany({
+      where: {
+        id: userId,
+        timezoneSource: DETECTED,
+        timezone: { not: input.timezone },
+      },
+      data: { timezone: input.timezone },
+    });
+    if (count > 0) {
+      await reanchorRolloverToZone(tx, userId, input.timezone, now);
+    }
   });
 }

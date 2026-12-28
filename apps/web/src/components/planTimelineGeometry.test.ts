@@ -11,6 +11,7 @@ import {
   FALLBACK_START_HOUR,
   formatTimeRange,
   intervalGeometry,
+  resolveEditedTimes,
   toTimeInputValue,
   validateBlockTimes,
   type TimelineSource,
@@ -513,5 +514,118 @@ describe("validateBlockTimes", () => {
       "scheduledEnd",
       "scheduledStart",
     ]);
+  });
+});
+
+describe("resolveEditedTimes", () => {
+  /** A local-time instant on any day of December 2026. */
+  const on = (day: number, hour: number, minute = 0, second = 0): string =>
+    new Date(2026, 11, day, hour, minute, second).toISOString();
+
+  /** The form values a card seeds from a block, untouched. */
+  const seeded = (block: { scheduledStart: string; scheduledEnd: string }) =>
+    [
+      toTimeInputValue(block.scheduledStart),
+      toTimeInputValue(block.scheduledEnd),
+    ] as const;
+
+  describe("an untouched form", () => {
+    it("gives back the very instants it was seeded from", () => {
+      const block = { scheduledStart: on(9, 9), scheduledEnd: on(9, 10) };
+
+      expect(resolveEditedTimes(block, ...seeded(block))).toEqual(block);
+    });
+
+    it("does not invert a block that crosses midnight", () => {
+      // 23:30 on the 9th to 00:30 on the 10th. Rebuilding the end from its
+      // `00:30` on the start's date is what used to put it 23 hours early.
+      const block = {
+        scheduledStart: on(9, 23, 30),
+        scheduledEnd: on(10, 0, 30),
+      };
+
+      expect(resolveEditedTimes(block, ...seeded(block))).toEqual(block);
+    });
+
+    it("keeps seconds a minute-precision input cannot show", () => {
+      const block = {
+        scheduledStart: on(9, 9, 0, 17),
+        scheduledEnd: on(9, 10, 0, 42),
+      };
+
+      expect(resolveEditedTimes(block, ...seeded(block))).toEqual(block);
+    });
+
+    it("keeps an untouched end exactly when only the start moves", () => {
+      const block = {
+        scheduledStart: on(9, 23, 30),
+        scheduledEnd: on(10, 0, 30),
+      };
+
+      expect(resolveEditedTimes(block, "23:00", "00:30")).toEqual({
+        scheduledStart: on(9, 23),
+        scheduledEnd: block.scheduledEnd,
+      });
+    });
+  });
+
+  describe("an edited end", () => {
+    const sameDay = { scheduledStart: on(9, 9), scheduledEnd: on(9, 10) };
+    const overnight = {
+      scheduledStart: on(9, 23, 30),
+      scheduledEnd: on(10, 0, 30),
+    };
+
+    it("lands on the start's date when it is later in the day", () => {
+      expect(resolveEditedTimes(sameDay, "09:00", "11:15")).toEqual({
+        scheduledStart: sameDay.scheduledStart,
+        scheduledEnd: on(9, 11, 15),
+      });
+    });
+
+    it("stays before the start on an ordinary block, for validation to refuse", () => {
+      const times = resolveEditedTimes(sameDay, "09:00", "08:30");
+
+      expect(times.scheduledEnd).toBe(on(9, 8, 30));
+      expect(
+        validateBlockTimes(times.scheduledStart, times.scheduledEnd),
+      ).toEqual({ scheduledEnd: END_BEFORE_START_ERROR });
+    });
+
+    it("means the next day on a block that already crossed midnight", () => {
+      expect(resolveEditedTimes(overnight, "23:30", "00:45")).toEqual({
+        scheduledStart: overnight.scheduledStart,
+        scheduledEnd: on(10, 0, 45),
+      });
+    });
+
+    it("comes back to the start's date when an overnight end is pulled in", () => {
+      // Not 23:45 on the 10th, a day and a quarter-hour long.
+      expect(resolveEditedTimes(overnight, "23:30", "23:45")).toEqual({
+        scheduledStart: overnight.scheduledStart,
+        scheduledEnd: on(9, 23, 45),
+      });
+    });
+
+    it("reads 00:00 as the midnight that closes the start's day", () => {
+      expect(resolveEditedTimes(sameDay, "09:00", "00:00")).toEqual({
+        scheduledStart: sameDay.scheduledStart,
+        scheduledEnd: on(10, 0),
+      });
+    });
+
+    it("follows an edited start onto its date", () => {
+      expect(resolveEditedTimes(sameDay, "13:00", "13:30")).toEqual({
+        scheduledStart: on(9, 13),
+        scheduledEnd: on(9, 13, 30),
+      });
+    });
+  });
+
+  it("hands an unreadable input on as an empty string", () => {
+    const block = { scheduledStart: on(9, 9), scheduledEnd: on(9, 10) };
+
+    expect(resolveEditedTimes(block, "", "10:00").scheduledStart).toBe("");
+    expect(resolveEditedTimes(block, "09:00", "").scheduledEnd).toBe("");
   });
 });

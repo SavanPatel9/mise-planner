@@ -22,7 +22,7 @@ import type {
 } from "@mise/shared";
 
 import { AppError } from "../errors.js";
-import { zonedTimeToUtc } from "../timezone.js";
+import { localDayStart } from "../timezone.js";
 import {
   getFreeBlocksForDay,
   type DayFreeBusy,
@@ -655,6 +655,13 @@ function toDayPlanDto(
  * retry locks it. Raising the isolation level is still not the answer — it
  * would make every re-plan pay for a race a single-user app only reaches by
  * double-click.
+ *
+ * The task read at the top is outside the transaction for the same reason the
+ * calendar round trip is: neither should hold a database transaction open. So
+ * a task hard-deleted between that read and the block insert — only a
+ * never-worked task can be, since M8-T1 — fails the insert's foreign key and
+ * surfaces `P2003`. The route retries that once as well: a fresh call re-reads
+ * the tasks, and the deleted one is no longer among them.
  */
 export async function planDay(
   userId: string,
@@ -794,29 +801,32 @@ const BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE =
   "Block times must fall on the plan's day";
 
 /**
- * Whether `scheduledStart`..`scheduledEnd` both fall within `planDate`'s local
+ * Which of `scheduledStart` and `scheduledEnd` fall outside `planDate`'s local
  * calendar day in `zone` — the same day `DailyPlan.date` holds for the block's
- * own plan.
+ * own plan — as the `fields` of the 400 that refuses them, or `null` when both
+ * are inside. Keyed by the wire field, the way `middleware/validate.ts` keys a
+ * failed parse, so the client can put the message beside the input that caused
+ * it rather than fall back to generic copy.
  *
  * The window is `[00:00, 24:00)` of that day *in `zone`*, not in UTC: a block
- * is edited in the user's own clock, and `zonedTimeToUtc` is what turns each
+ * is edited in the user's own clock, and `localDayStart` is what turns each
  * end into the UTC instant to compare against. `planDate` stands for the day
  * through its UTC fields — the same `@db.Date` representation `toDayKey`
  * reads — so the next day is built the same way, one UTC calendar day later,
  * with no assumption about how long that local day actually runs: a 23- or
- * 25-hour DST day is whatever `zonedTimeToUtc` says its midnights are, not a
+ * 25-hour DST day is whatever `localDayStart` says its two ends are, not a
  * fixed 24 hours added to the first.
  *
  * `zone` must already be resolvable (`resolvableZoneOrDefault`, applied by
- * the caller), the same contract `zonedTimeToUtc` documents.
+ * the caller), the same contract `localDayStart` documents.
  */
-function withinPlanDay(
+function fieldsOutsidePlanDay(
   scheduledStart: Date,
   scheduledEnd: Date,
   planDate: Date,
   zone: string,
-): boolean {
-  const dayStart = zonedTimeToUtc(planDate, 0, 0, zone);
+): Record<string, string> | null {
+  const dayStart = localDayStart(planDate, zone);
   const nextDay = new Date(
     Date.UTC(
       planDate.getUTCFullYear(),
@@ -824,12 +834,17 @@ function withinPlanDay(
       planDate.getUTCDate() + 1,
     ),
   );
-  const dayEnd = zonedTimeToUtc(nextDay, 0, 0, zone);
+  const dayEnd = localDayStart(nextDay, zone);
 
-  return (
-    scheduledStart.getTime() >= dayStart.getTime() &&
-    scheduledEnd.getTime() <= dayEnd.getTime()
-  );
+  const fields: Record<string, string> = {};
+  if (scheduledStart.getTime() < dayStart.getTime()) {
+    fields.scheduledStart = BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE;
+  }
+  if (scheduledEnd.getTime() > dayEnd.getTime()) {
+    fields.scheduledEnd = BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE;
+  }
+
+  return Object.keys(fields).length === 0 ? null : fields;
 }
 
 /**
@@ -871,12 +886,12 @@ function toBlockUpdateData(input: UpdatePlanBlockInput): BlockUpdateData {
  * 1. A `findFirst` scoped by `PlanBlockScope` — id *and* `plan: { userId }` —
  *    reads the block and its plan's `date` together. This runs *before* the
  *    write on purpose: it is both the ownership check and, for a times-patch,
- *    the source of the day `withinPlanDay` validates against, and running it
+ *    the source of the day `fieldsOutsidePlanDay` validates against, and running it
  *    first means a block that is not this user's 404s before a window check
  *    ever runs — a foreign block with out-of-day times still 404s, never
  *    400s, which would otherwise leak that the id exists.
  * 2. If both `scheduledStart` and `scheduledEnd` are in the patch (the route
- *    schema guarantees they travel together or not at all), `withinPlanDay`
+ *    schema guarantees they travel together or not at all), `fieldsOutsidePlanDay`
  *    checks them against the date statement 1 read. A `sortOrder`-only patch
  *    has no times to check and skips this.
  * 3. `updateMany`, for `updateTask`'s reason (`services/tasks.ts`) and one
@@ -923,15 +938,14 @@ export async function updatePlanBlock(
       input.scheduledStart !== undefined &&
       input.scheduledEnd !== undefined
     ) {
-      if (
-        !withinPlanDay(
-          input.scheduledStart,
-          input.scheduledEnd,
-          existing.plan.date,
-          zone,
-        )
-      ) {
-        throw new AppError(400, BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE);
+      const outside = fieldsOutsidePlanDay(
+        input.scheduledStart,
+        input.scheduledEnd,
+        existing.plan.date,
+        zone,
+      );
+      if (outside !== null) {
+        throw new AppError(400, BLOCK_TIMES_OUTSIDE_PLAN_DAY_MESSAGE, outside);
       }
     }
 

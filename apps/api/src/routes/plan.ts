@@ -13,6 +13,7 @@ import type { DayPlanDto } from "@mise/shared";
 import { Router } from "express";
 
 import { userIdOf } from "../auth/requireAuth.js";
+import { AppError } from "../errors.js";
 import {
   createRateLimit,
   type RateLimitOptions,
@@ -39,6 +40,20 @@ export const PLAN_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
 
 /** Prisma's unique-violation code, raised on the race `planDay` documents. */
 const UNIQUE_CONSTRAINT_VIOLATION = "P2002";
+
+/**
+ * Prisma's foreign-key-violation code: a block insert naming a task that was
+ * hard-deleted after `planDay` read it — the other race its comment documents.
+ */
+const FOREIGN_KEY_VIOLATION = "P2003";
+
+/**
+ * What a plan request gets when a task was deleted under it twice running. A
+ * 409, not a 500: nothing is broken, the task list moved while it was being
+ * planned, and asking again is the whole remedy.
+ */
+const TASKS_CHANGED_MESSAGE =
+  "Your tasks changed while the day was being planned. Try again.";
 
 // One validator per schema-and-source, built once at module load, as in
 // `routes/sessions.ts`.
@@ -77,6 +92,14 @@ function isUniqueConstraintViolation(err: unknown): boolean {
   return (
     err instanceof Prisma.PrismaClientKnownRequestError &&
     err.code === UNIQUE_CONSTRAINT_VIOLATION
+  );
+}
+
+/** The same test for the concurrent task delete `planDay` documents. */
+function isForeignKeyViolation(err: unknown): boolean {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError &&
+    err.code === FOREIGN_KEY_VIOLATION
   );
 }
 
@@ -125,15 +148,27 @@ export function createPlanRouter(overrides: RateLimitOptions = {}): Router {
     try {
       plan = await planDay(userId, today);
     } catch (err) {
-      if (!isUniqueConstraintViolation(err)) {
+      if (!isUniqueConstraintViolation(err) && !isForeignKeyViolation(err)) {
         throw err;
       }
 
-      // The documented first-plan-of-the-day race (`planDay`): the loser of
-      // the insert retries exactly once, by when the plan row exists and its
-      // own upsert takes the lock instead of racing the insert again. A
-      // second failure is not this race and propagates to the error handler.
-      plan = await planDay(userId, today);
+      // The two documented races (`planDay`), retried exactly once. The loser
+      // of the first-plan-of-the-day insert finds the plan row there on its
+      // second go and locks it instead of racing the insert again; a plan
+      // whose task was deleted under it re-reads the tasks and no longer
+      // places the one that is gone. A second unique violation is not that
+      // race and propagates to the error handler. A second foreign-key
+      // violation means yet another task went meanwhile — still not a fault
+      // of the server's, so it is a 409 the client can act on, never a 500.
+      try {
+        plan = await planDay(userId, today);
+      } catch (again) {
+        if (isForeignKeyViolation(again)) {
+          throw new AppError(409, TASKS_CHANGED_MESSAGE);
+        }
+
+        throw again;
+      }
     }
 
     res.json(plan);

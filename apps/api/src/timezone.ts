@@ -3,8 +3,7 @@
 // *stored* zone gets when it can't. Neither belongs to one endpoint — the
 // predicate gates what `routes/settings.schema.ts` lets into the column, the
 // fallback decides what the readers below do with a column that has gone bad —
-// so they live here rather than in either. (`services/rollover.ts` keeps its own
-// copy of the fallback, folded into the day formatter it needs anyway.)
+// so they live here rather than in either.
 
 /** Zone used when the stored one is unusable. */
 export const DEFAULT_TIME_ZONE = "UTC";
@@ -30,12 +29,11 @@ let warnedUnusableZone = false;
 /**
  * A stored zone, or UTC if this process cannot resolve it.
  *
- * The fallback rather than a throw, for the same reason as in
- * `services/rollover.ts`: the column is validated on the way in
+ * The fallback rather than a throw: the column is validated on the way in
  * (`routes/settings.schema.ts`), so a value ICU rejects here means the zone
  * database moved under a row that was valid when written — which must cost the
- * user a request measured in the wrong zone, not a failed request. The log
- * follows the same rule: once per process, since the condition persists until
+ * user a request (or, for the rollover, a day) measured in the wrong zone, not
+ * a failed request. The log follows the same rule: once per process, since the condition persists until
  * the column is rewritten and a line per request would only bury it. The line
  * names the column, never its value — a zone is not secret, but it is the
  * user's location, and nothing in this process logs user data.
@@ -148,10 +146,7 @@ export function zonedTimeToUtc(
  * Unlike `zonedTimeToUtc`, `timeZone` does not have to already be resolvable:
  * it is run through `resolvableZoneOrDefault` here, so an unusable zone
  * degrades to `DEFAULT_TIME_ZONE` (logged once, by that function's own latch)
- * rather than letting `wallClockMs` throw `RangeError`. This is the same
- * fallback the private `localDay` in `services/rollover.ts` (~line 35)
- * applies through its own copy — see that file's comment for why the copy
- * exists instead of a shared import.
+ * rather than letting `wallClockMs` throw `RangeError`.
  */
 export function localDay(now: Date, timeZone: string): Date {
   const wall = new Date(wallClockMs(now, resolvableZoneOrDefault(timeZone)));
@@ -159,4 +154,59 @@ export function localDay(now: Date, timeZone: string): Date {
   return new Date(
     Date.UTC(wall.getUTCFullYear(), wall.getUTCMonth(), wall.getUTCDate()),
   );
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * The UTC instant at which the local day `day` labels begins in `timeZone` —
+ * the one function every day boundary is built from (`dayWindow` in
+ * `services/summary.ts`, the rollover's stale-session close, the plan-day
+ * check in `services/planner.ts`), so they cannot disagree about where a day
+ * starts. `day` is the UTC midnight standing for a calendar date, as for
+ * `zonedTimeToUtc`; `timeZone` must likewise be one ICU resolves.
+ *
+ * Ordinarily that instant is local midnight. The rule for the day on which
+ * local midnight does not exist — zones that spring forward *at* midnight
+ * (America/Santiago, America/Havana), where the clock goes from 23:59:59
+ * straight to 01:00 — is **shift forward**: the day begins at the first
+ * instant that does exist on it, the transition itself. `zonedTimeToUtc` alone
+ * answers one step before the gap, which is 23:00 on the *previous* day; a
+ * window built from that would hand an hour of yesterday to today.
+ *
+ * Shifting forward keeps consecutive days gapless and non-overlapping, since
+ * each day's end is the next day's start through this same function: the
+ * spring-forward day is 23 hours long, a fall-back day 25. A local midnight
+ * that happens twice resolves to its first occurrence, as `zonedTimeToUtc`
+ * documents, which is where that day begins.
+ */
+export function localDayStart(day: Date, timeZone: string): Date {
+  const midnightWall = Date.UTC(
+    day.getUTCFullYear(),
+    day.getUTCMonth(),
+    day.getUTCDate(),
+  );
+  const candidate = zonedTimeToUtc(day, 0, 0, timeZone);
+
+  if (wallClockMs(candidate, timeZone) >= midnightWall) {
+    return candidate;
+  }
+
+  // Local midnight is inside a gap and `candidate` sits before it. The wall
+  // clock only moves forward across a spring-forward, so the first instant
+  // reading midnight or later can be bisected for; a day past `candidate` is
+  // comfortably beyond any gap.
+  let before = candidate.getTime();
+  let atOrAfter = before + DAY_MS;
+  while (atOrAfter - before > 1) {
+    const middle = before + Math.floor((atOrAfter - before) / 2);
+
+    if (wallClockMs(new Date(middle), timeZone) >= midnightWall) {
+      atOrAfter = middle;
+    } else {
+      before = middle;
+    }
+  }
+
+  return new Date(atOrAfter);
 }

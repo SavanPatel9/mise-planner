@@ -106,6 +106,24 @@ describe("todayKey", () => {
     expect(todayKey(new Date(2024, 1, 29, 12, 0))).toBe("2024-02-29");
   });
 
+  describe("in a named zone", () => {
+    // 03:30Z on the 10th: still the 9th in Chicago, already the 10th in Tokyo.
+    const NIGHT = new Date("2026-12-10T03:30:00.000Z");
+
+    it("names the day the zone is on, whatever the browser's own", () => {
+      expect(todayKey(NIGHT, "America/Chicago")).toBe("2026-12-09");
+      expect(todayKey(NIGHT, "Asia/Tokyo")).toBe("2026-12-10");
+      expect(todayKey(NIGHT, "UTC")).toBe("2026-12-10");
+    });
+
+    it("measures a zone it cannot resolve in UTC, as the API does", () => {
+      expect(todayKey(NIGHT, "Mars/Olympus_Mons")).toBe("2026-12-10");
+      expect(todayKey(new Date("2026-12-09T23:30:00.000Z"), "")).toBe(
+        "2026-12-09",
+      );
+    });
+  });
+
   describe("with no clock given", () => {
     afterEach(() => {
       vi.useRealTimers();

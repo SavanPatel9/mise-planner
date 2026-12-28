@@ -18,9 +18,11 @@ function normalize(email: string): string {
 }
 
 /**
- * Re-read on every call rather than cached at module load: the var is read
- * once per sign-in (not a hot path), and caching would make the value depend
- * on import order.
+ * Re-read on every call rather than cached at module load: the var is read on
+ * every authenticated request (`deserializeUser` checks it, so a removed
+ * address loses access at once) — one env lookup and a split, cheap enough for
+ * that path — and caching would both make the value depend on import order
+ * and defeat that revocation.
  */
 function loadAllowlist(): Set<string> {
   const raw = process.env[ALLOWLIST_VAR];

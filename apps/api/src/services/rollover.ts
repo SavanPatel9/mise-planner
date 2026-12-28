@@ -13,7 +13,11 @@
 import { prisma } from "@mise/db";
 import type { TaskStatus } from "@mise/shared";
 
-import { isResolvableTimeZone, zonedTimeToUtc } from "../timezone.js";
+import {
+  localDay,
+  localDayStart,
+  resolvableZoneOrDefault,
+} from "../timezone.js";
 import {
   closeStaleSessions,
   type StaleSessionTransactionClient,
@@ -24,75 +28,6 @@ import {
  * are settled and keep the `deferCount` they ended with.
  */
 const UNFINISHED_STATUSES = ["TODO", "IN_PROGRESS"] satisfies TaskStatus[];
-
-/** Zone the "day" is measured in when the stored one is unusable. */
-const DEFAULT_TIME_ZONE = "UTC";
-
-/**
- * The local calendar day of `now` in `timeZone`, as the UTC midnight that
- * stands for it. A `@db.Date` column has no time and no zone, and Prisma reads
- * and writes it as the UTC midnight of that date — so "today" has to be built
- * that way to compare against the stored value.
- *
- * An unusable stored zone falls back to UTC rather than throwing: the column is
- * validated on the way in (`routes/settings.schema.ts`), so a value ICU rejects
- * here means the zone database moved under a row that was valid when written —
- * which must cost the user a day measured in the wrong zone, not every
- * authenticated request. The log follows the same rule: once per process, since
- * the condition persists until the column is rewritten and a line per request
- * would only bury it. The line names the column, never its value.
- */
-function localDay(now: Date, timeZone: string): Date {
-  return new Date(`${formatDay(now, timeZone)}T00:00:00.000Z`);
-}
-
-let warnedUnusableZone = false;
-
-function formatDay(now: Date, timeZone: string): string {
-  try {
-    return dayFormat(timeZone).format(now);
-  } catch {
-    if (!warnedUnusableZone) {
-      warnedUnusableZone = true;
-      console.error(
-        "[api] rollover: unusable User.timezone, measuring the day in UTC",
-      );
-    }
-
-    return dayFormat(DEFAULT_TIME_ZONE).format(now);
-  }
-}
-
-/**
- * The UTC *instant* at which the local day `day` labels begins — local
- * midnight in `timeZone` — as opposed to `localDay`'s return value, which is
- * the UTC midnight standing for the calendar date and is hours away from that
- * instant in any zone but UTC. Built the way `dayWindow` in
- * `services/summary.ts` builds `window.start`, so the rollover and the summary
- * agree on where a day begins.
- *
- * The zone goes through the predicate rather than `resolvableZoneOrDefault`:
- * the fallback is the same, but that function logs it, and `formatDay` above
- * has already written this module's one line about an unusable zone.
- */
-function localDayStart(day: Date, timeZone: string): Date {
-  return zonedTimeToUtc(
-    day,
-    0,
-    0,
-    isResolvableTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE,
-  );
-}
-
-function dayFormat(timeZone: string): Intl.DateTimeFormat {
-  // en-CA formats as YYYY-MM-DD, which is the shape `localDay` parses.
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
-}
 
 interface FindTimeZoneArgs {
   where: { id: string };
@@ -105,6 +40,23 @@ interface ClaimDayArgs {
     AND: [{ OR: [{ lastRolloverOn: null }, { lastRolloverOn: { lt: Date } }] }];
   };
   data: { lastRolloverOn: Date };
+}
+
+/**
+ * The re-anchor a timezone change issues (`reanchorRolloverToZone`): the same
+ * conditional shape as the claim, minus its `null` arm — a user who has never
+ * rolled has nothing to re-anchor.
+ */
+interface ReanchorDayArgs {
+  where: { id: string; lastRolloverOn: { lt: Date } };
+  data: { lastRolloverOn: Date };
+}
+
+/** The one statement `reanchorRolloverToZone` issues. */
+export interface RolloverReanchorClient {
+  user: {
+    updateMany: (args: ReanchorDayArgs) => Promise<{ count: number }>;
+  };
 }
 
 interface DeferTasksArgs {
@@ -161,22 +113,31 @@ export interface RolloverClient {
  * (`closeStaleSessions`), after the increment and inside the same transaction.
  * A throw from it therefore takes the claim and the increment back with it,
  * and the next request retries all three.
+ *
+ * Resolves to whether this call won the claim, once the transaction has
+ * committed — what lets the caller hang once-a-day housekeeping on it without
+ * that work joining the transaction (see `middleware/rollover.ts`).
  */
 export async function rolloverIfNeeded(
   userId: string,
   now: Date,
   client: RolloverClient = prisma,
-): Promise<void> {
-  await client.$transaction(async (tx) => {
+): Promise<boolean> {
+  return client.$transaction(async (tx) => {
     const user = await tx.user.findUnique({
       where: { id: userId },
       select: { timezone: true },
     });
     if (user === null) {
-      return;
+      return false;
     }
 
-    const today = localDay(now, user.timezone);
+    // Resolved once, so the claim's day and the day's start are measured in
+    // the same zone and an unusable stored one costs a single log line — a day
+    // measured in UTC rather than every authenticated request failing (see
+    // `resolvableZoneOrDefault`).
+    const zone = resolvableZoneOrDefault(user.timezone);
+    const today = localDay(now, zone);
 
     const { count } = await tx.user.updateMany({
       where: {
@@ -188,7 +149,7 @@ export async function rolloverIfNeeded(
       data: { lastRolloverOn: today },
     });
     if (count === 0) {
-      return;
+      return false;
     }
 
     await tx.task.updateMany({
@@ -196,11 +157,46 @@ export async function rolloverIfNeeded(
       data: { deferCount: { increment: 1 } },
     });
 
-    await closeStaleSessions(
-      tx,
-      userId,
-      localDayStart(today, user.timezone),
-      now,
-    );
+    await closeStaleSessions(tx, userId, localDayStart(today, zone), now);
+
+    return true;
+  });
+}
+
+/**
+ * Re-anchors `lastRolloverOn` for a user whose `timezone` is being changed to
+ * `timeZone`: the local day `now` falls on in the *new* zone counts as already
+ * rolled. Every writer of `User.timezone` calls this in the transaction that
+ * writes a different zone (`services/settings.ts`), and only then — a write of
+ * the zone already stored must not touch the date.
+ *
+ * Without it, a move east after today's rollover can put the local day on
+ * tomorrow's date within the hour: the claim in `rolloverIfNeeded` would match
+ * again and `deferCount` would be incremented twice for one day of not doing
+ * the task (and the stale-session close re-run with it).
+ *
+ * One conditional statement, the claim's own shape: `lt` only ever moves the
+ * date forward, so a move west leaves it where it was, and it does not match
+ * a `null` — a user who has never rolled still gets their first rollover.
+ *
+ * The west case is accepted, not fixed. After an east move has anchored the
+ * date on (new-zone) tomorrow, moving back west leaves that anchor in place,
+ * so the day it names is already claimed when the western clock reaches it:
+ * that one day's rollover is skipped, or — seen from the other side — arrives
+ * a day late. The cost is one missing `deferCount` increment for a user who
+ * crossed zones twice inside a day, which is cheaper than any rule that could
+ * move the date backwards and so re-open a day already counted.
+ */
+export async function reanchorRolloverToZone(
+  tx: RolloverReanchorClient,
+  userId: string,
+  timeZone: string,
+  now: Date,
+): Promise<void> {
+  const today = localDay(now, timeZone);
+
+  await tx.user.updateMany({
+    where: { id: userId, lastRolloverOn: { lt: today } },
+    data: { lastRolloverOn: today },
   });
 }

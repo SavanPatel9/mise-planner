@@ -6,10 +6,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // with the service's outcome, not about the rollover itself
 // (`services/rollover.test.ts` owns that). The spy lives outside the factory
 // (`vi.hoisted`) so each test can re-arm it.
-const service = vi.hoisted(() => ({ rolloverIfNeeded: vi.fn() }));
+const service = vi.hoisted(() => ({
+  rolloverIfNeeded: vi.fn(),
+  pruneExpiredSessions: vi.fn(),
+}));
 
 vi.mock("../services/rollover.js", () => ({
   rolloverIfNeeded: service.rolloverIfNeeded,
+}));
+
+// The session store's sweep, likewise a double: `auth/session.test.ts` owns
+// what it does, this file owns when it is called.
+vi.mock("../auth/session.js", () => ({
+  pruneExpiredSessions: service.pruneExpiredSessions,
 }));
 
 import { errorHandler } from "./errorHandler.js";
@@ -58,7 +67,9 @@ describe("the rollover middleware", () => {
   beforeEach(() => {
     settled = false;
     service.rolloverIfNeeded.mockReset();
-    service.rolloverIfNeeded.mockResolvedValue(undefined);
+    // The ordinary request: the day was already claimed.
+    service.rolloverIfNeeded.mockResolvedValue(false);
+    service.pruneExpiredSessions.mockReset();
     errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   });
 
@@ -175,6 +186,75 @@ describe("the rollover middleware", () => {
 
     expect(response.status).toBe(500);
     expect(service.rolloverIfNeeded).not.toHaveBeenCalled();
+  });
+
+  describe("the expired-session sweep", () => {
+    it("sweeps once on the request that won the day's claim", async () => {
+      service.rolloverIfNeeded.mockResolvedValue(true);
+
+      const response = await request(buildApp()).get("/thing");
+
+      expect(response.status).toBe(200);
+      expect(service.pruneExpiredSessions).toHaveBeenCalledTimes(1);
+      // Nothing of the request goes with it: the sweep is not user-scoped.
+      expect(service.pruneExpiredSessions).toHaveBeenCalledWith();
+    });
+
+    it("starts the sweep only after the rollover has settled", async () => {
+      let settledAtSweep: boolean | null = null;
+      service.rolloverIfNeeded.mockImplementation(
+        () =>
+          new Promise<boolean>((resolve) => {
+            setTimeout(() => {
+              settled = true;
+              resolve(true);
+            }, 10);
+          }),
+      );
+      service.pruneExpiredSessions.mockImplementation(() => {
+        settledAtSweep = settled;
+      });
+
+      await request(buildApp()).get("/thing");
+
+      // After the transaction's promise resolved — committed — never inside.
+      expect(settledAtSweep).toBe(true);
+    });
+
+    it("does not sweep on a request that lost the claim", async () => {
+      service.rolloverIfNeeded.mockResolvedValue(false);
+
+      await request(buildApp()).get("/thing");
+
+      expect(service.pruneExpiredSessions).not.toHaveBeenCalled();
+    });
+
+    it("does not sweep when the rollover failed", async () => {
+      service.rolloverIfNeeded.mockRejectedValue(new Error("tx failed"));
+
+      await request(buildApp()).get("/thing");
+
+      expect(service.pruneExpiredSessions).not.toHaveBeenCalled();
+    });
+
+    it("serves the request when the sweep throws, logging the class alone", async () => {
+      class StoreDown extends Error {}
+      service.rolloverIfNeeded.mockResolvedValue(true);
+      service.pruneExpiredSessions.mockImplementation(() => {
+        throw new StoreDown(`prune failed ${INTERNAL_SENTINEL}`);
+      });
+
+      const response = await request(buildApp()).get("/thing");
+
+      expect(response.status).toBe(200);
+      expect(response.body.ok).toBe(true);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0]).toEqual([
+        "[api] session prune failed:",
+        "StoreDown",
+      ]);
+      expect(loggedText()).not.toContain(INTERNAL_SENTINEL);
+    });
   });
 });
 

@@ -2,11 +2,11 @@ import type { BusyIntervalDto, PlanBlockDto, TaskStatus } from "@mise/shared";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import {
-  applyTimeInput,
   blockGeometry,
   busyGeometry,
   deriveTimelineWindow,
   formatTimeRange,
+  resolveEditedTimes,
   toTimeInputValue,
   type IntervalGeometry,
 } from "./planTimelineGeometry";
@@ -125,8 +125,15 @@ function PlanBlockCard({
     seeded.end !== block.scheduledEnd
   ) {
     setSeeded({ start: block.scheduledStart, end: block.scheduledEnd });
-    setStart(toTimeInputValue(block.scheduledStart));
-    setEnd(toTimeInputValue(block.scheduledEnd));
+    // Not while the card is showing an error against these inputs: a refused
+    // save rolls the block back to its stored times in the same update that
+    // sets the error, and re-seeding then would throw away the very values
+    // the message is about — the user would have to type them again to fix
+    // them.
+    if (fieldErrors === undefined) {
+      setStart(toTimeInputValue(block.scheduledStart));
+      setEnd(toTimeInputValue(block.scheduledEnd));
+    }
   }
 
   const closedLabel = CLOSED_LABELS[block.status];
@@ -162,14 +169,12 @@ function PlanBlockCard({
       return;
     }
 
-    // Both times are put back on the block's own calendar date — a time input
-    // carries no date, and a day's plan does not move between days. An input
-    // the helper cannot read becomes `""`, which the page's validation names.
-    onSaveTimes(
-      block,
-      applyTimeInput(block.scheduledStart, start) ?? "",
-      applyTimeInput(block.scheduledStart, end) ?? "",
-    );
+    // A time input carries no date, so each value is put back against the
+    // block's own instants — `resolveEditedTimes` holds the rule, including
+    // what an untouched input and an end past midnight mean. An input it
+    // cannot read becomes `""`, which the page's validation names.
+    const times = resolveEditedTimes(block, start, end);
+    onSaveTimes(block, times.scheduledStart, times.scheduledEnd);
   };
 
   return (

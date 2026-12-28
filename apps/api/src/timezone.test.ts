@@ -134,3 +134,110 @@ describe("localDay", () => {
     ).toEqual(new Date("2026-12-08T00:00:00.000Z"));
   });
 });
+
+describe("localDayStart", () => {
+  const day = (date: string): Date => new Date(`${date}T00:00:00.000Z`);
+  const HOUR_MS = 60 * 60 * 1000;
+
+  it("is local midnight on an ordinary day", async () => {
+    const { localDayStart } = await freshTimezoneModule();
+
+    expect(localDayStart(day("2026-12-07"), "America/Chicago")).toEqual(
+      new Date("2026-12-07T06:00:00.000Z"),
+    );
+    expect(localDayStart(day("2026-12-07"), "UTC")).toEqual(day("2026-12-07"));
+    expect(localDayStart(day("2026-12-07"), "Asia/Tokyo")).toEqual(
+      new Date("2026-12-06T15:00:00.000Z"),
+    );
+  });
+
+  it("ignores the time of day on the date it is handed", async () => {
+    const { localDayStart } = await freshTimezoneModule();
+
+    expect(
+      localDayStart(new Date("2026-12-07T17:45:00.000Z"), "America/Chicago"),
+    ).toEqual(new Date("2026-12-07T06:00:00.000Z"));
+  });
+
+  it("agrees with zonedTimeToUtc wherever local midnight exists", async () => {
+    const { localDayStart, zonedTimeToUtc } = await freshTimezoneModule();
+
+    // Chicago's transitions are at 02:00, so midnight exists on both days
+    // either side of each — the days this function must leave alone.
+    for (const date of [
+      "2026-03-08",
+      "2026-03-09",
+      "2026-11-01",
+      "2026-11-02",
+    ]) {
+      expect(localDayStart(day(date), "America/Chicago")).toEqual(
+        zonedTimeToUtc(day(date), 0, 0, "America/Chicago"),
+      );
+    }
+  });
+
+  // America/Santiago springs forward *at* midnight: on 2026-09-06 the clock
+  // goes from 23:59:59 (UTC-4) straight to 01:00 (UTC-3), at 04:00Z.
+  describe("a day whose local midnight does not exist", () => {
+    const ZONE = "America/Santiago";
+    const TRANSITION = new Date("2026-09-06T04:00:00.000Z");
+
+    it("shifts forward to the first instant that exists on the day", async () => {
+      const { localDayStart, localDay, zonedTimeToUtc } =
+        await freshTimezoneModule();
+
+      const start = localDayStart(day("2026-09-06"), ZONE);
+
+      expect(start).toEqual(TRANSITION);
+      // On the day it starts, and the instant before it is not.
+      expect(localDay(start, ZONE)).toEqual(day("2026-09-06"));
+      expect(localDay(new Date(start.getTime() - 1), ZONE)).toEqual(
+        day("2026-09-05"),
+      );
+      // The general contract is untouched: one step before the gap, which is
+      // 23:00 on the previous day — the answer a day boundary must not use.
+      expect(zonedTimeToUtc(day("2026-09-06"), 0, 0, ZONE)).toEqual(
+        new Date("2026-09-06T03:00:00.000Z"),
+      );
+    });
+
+    it("makes that day 23 hours long, with no gap and no overlap around it", async () => {
+      const { localDayStart } = await freshTimezoneModule();
+
+      const previous = localDayStart(day("2026-09-05"), ZONE);
+      const start = localDayStart(day("2026-09-06"), ZONE);
+      const next = localDayStart(day("2026-09-07"), ZONE);
+
+      expect(next.getTime() - start.getTime()).toBe(23 * HOUR_MS);
+      // The previous day is an ordinary one, and ends exactly where the
+      // short day begins.
+      expect(start.getTime() - previous.getTime()).toBe(24 * HOUR_MS);
+    });
+
+    it("does the same for Havana, which also moves at midnight", async () => {
+      const { localDayStart } = await freshTimezoneModule();
+
+      const start = localDayStart(day("2026-03-08"), "America/Havana");
+      const next = localDayStart(day("2026-03-09"), "America/Havana");
+
+      expect(start).toEqual(new Date("2026-03-08T05:00:00.000Z"));
+      expect(next.getTime() - start.getTime()).toBe(23 * HOUR_MS);
+    });
+  });
+
+  it("makes a fall-back day 25 hours long", async () => {
+    const { localDayStart } = await freshTimezoneModule();
+
+    // Santiago repeats 23:00–24:00 on 2026-04-04; Chicago repeats 01:00–02:00
+    // on 2026-11-01.
+    for (const [zone, date, nextDate] of [
+      ["America/Santiago", "2026-04-04", "2026-04-05"],
+      ["America/Chicago", "2026-11-01", "2026-11-02"],
+    ] as const) {
+      const start = localDayStart(day(date), zone);
+      const next = localDayStart(day(nextDate), zone);
+
+      expect(next.getTime() - start.getTime()).toBe(25 * HOUR_MS);
+    }
+  });
+});

@@ -64,13 +64,46 @@ export function outcomeLabel(outcome: TaskOutcome | null | undefined): string {
     : OUTCOME_LABELS[outcome];
 }
 
+/** The zone the API measures a day in when the stored one is unusable. */
+const FALLBACK_TIME_ZONE = "UTC";
+
+/** The calendar day `now` falls on in `timeZone`, as a day key. */
+function dayKeyIn(now: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const part = (type: Intl.DateTimeFormatPartTypes): string =>
+    parts.find((candidate) => candidate.type === type)?.value ?? "";
+
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
 /**
- * Today in the browser's own zone, as the `YYYY-MM-DD` day key the summary
- * endpoint takes. Built from the local date parts rather than
- * `toISOString().slice(0, 10)`, which is the UTC day and so names tomorrow in
- * the evening east of UTC and yesterday in the morning west of it.
+ * Today as the `YYYY-MM-DD` day key the summary endpoint takes.
+ *
+ * With a `timeZone` — the user's stored one — it is the day the *server*
+ * calls today, which is the day its summaries, plans and rollover are cut by.
+ * The browser's own day is a different one whenever the browser sits in
+ * another zone on the far side of a midnight. A stored zone this browser
+ * cannot resolve is measured in UTC, the same fallback the API applies
+ * (`resolvableZoneOrDefault`), so the two still agree.
+ *
+ * Without one it is the browser's own day, built from the local date parts
+ * rather than `toISOString().slice(0, 10)`, which is the UTC day and so names
+ * tomorrow in the evening east of UTC and yesterday in the morning west of it.
  */
-export function todayKey(now: Date = new Date()): string {
+export function todayKey(now: Date = new Date(), timeZone?: string): string {
+  if (timeZone !== undefined) {
+    try {
+      return dayKeyIn(now, timeZone);
+    } catch {
+      return dayKeyIn(now, FALLBACK_TIME_ZONE);
+    }
+  }
+
   const pad = (value: number) => String(value).padStart(2, "0");
   return `${String(now.getFullYear())}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }

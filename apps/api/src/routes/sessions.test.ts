@@ -2351,6 +2351,40 @@ describe("the sessions router", () => {
       ]);
     });
 
+    it("floors a backwards clock at the open segment's start, closing and opening on that instant", async () => {
+      const { app, cookie } = await signedInApp();
+      // The clock has stepped back behind the open segment's start: switching
+      // at it literally would close that segment before it began and open the
+      // next one overlapping it.
+      vi.setSystemTime(BEFORE_STARTED_AT);
+
+      const response = await request(app)
+        .post(SWITCH_PATH)
+        .set("Cookie", cookie)
+        .send({ taskId: TASK_B });
+
+      expect(response.status).toBe(200);
+
+      const closed = lastArg<{ data: { endedAt: Date } }>(
+        db.txSessionSegmentUpdateMany,
+      );
+      const opened = lastArg<{ data: { startedAt: Date } }>(
+        db.txSessionSegmentCreate,
+      );
+
+      // Zero length, never negative: both writes land on the segment's own
+      // start, and on the same instance of it.
+      expect(closed.data.endedAt).toEqual(STARTED_AT);
+      expect(opened.data.startedAt).toBe(closed.data.endedAt);
+      expect(closed.data.endedAt.getTime()).toBeGreaterThanOrEqual(
+        STARTED_AT.getTime(),
+      );
+      expect((response.body as ActiveSessionDto).openSegment).toMatchObject({
+        taskId: TASK_B,
+        startedAt: STARTED_ISO,
+      });
+    });
+
     it("refuses a switch to a task the session does not hold, before any write", async () => {
       const { app, cookie } = await signedInApp();
       vi.setSystemTime(SWITCHED_AT);

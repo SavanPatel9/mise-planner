@@ -33,11 +33,13 @@ vi.mock("@mise/db", () => ({
 
 import { createApp } from "./app.js";
 import { configurePassport } from "./auth/passport.js";
+import { requireAuth } from "./auth/requireAuth.js";
 import { SESSION_COOKIE_NAME } from "./auth/session.js";
 import {
   DEFAULT_GENERAL_RATE_LIMIT_MAX,
   DEFAULT_RATE_LIMIT_MAX,
 } from "./middleware/rateLimit.js";
+import { rollover } from "./middleware/rollover.js";
 
 // Distinctive string so a leak of the request body into the response is
 // unambiguous — body-parser quotes the offending fragment in its own message
@@ -208,6 +210,92 @@ describe("createApp", () => {
     // proves the 401 above came from the gate and not from a missing route.
     expect(response.status).toBe(404);
     expect(response.body).toEqual({ error: "Not Found" });
+  });
+
+  // F14: the rollover used to be mounted on `/api`, so a signed-in request
+  // for a path nothing serves still opened its transaction on the way to the
+  // 404.
+  describe("where the day rollover runs", () => {
+    /** One path under each gated router that the router itself does not serve. */
+    const GATED_MOUNTS = [
+      "/api/tasks",
+      "/api/sessions",
+      "/api/settings",
+      "/api/dump",
+      "/api/plan",
+      "/api/summary",
+    ];
+
+    it("opens no rollover transaction for a signed-in request to an unknown path", async () => {
+      const app = buildApp();
+      const cookie = await signIn(app);
+      db.transaction.mockClear();
+      db.userUpdateMany.mockClear();
+
+      for (const path of ["/api/nope", "/api/taskss", "/api/plans/today"]) {
+        const response = await request(app).get(path).set("Cookie", cookie);
+
+        expect(response.status).toBe(404);
+        expect(response.body).toEqual({ error: "Not Found" });
+      }
+
+      expect(db.transaction).not.toHaveBeenCalled();
+      expect(db.userUpdateMany).not.toHaveBeenCalled();
+    });
+
+    it.each(GATED_MOUNTS)(
+      "carries the rollover on a request under %s",
+      async (mount) => {
+        const app = buildApp();
+        const cookie = await signIn(app);
+        db.transaction.mockClear();
+
+        // A path the router has no handler for, so the only transaction the
+        // request can have opened is the rollover's.
+        const response = await request(app)
+          .put(`${mount}/mount-probe/mount-probe`)
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(404);
+        expect(db.transaction).toHaveBeenCalledTimes(1);
+        expect(db.userUpdateMany).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it("does not carry it for a request the gate refuses", async () => {
+      const response = await request(buildApp()).get("/api/tasks");
+
+      expect(response.status).toBe(401);
+      expect(db.transaction).not.toHaveBeenCalled();
+    });
+
+    // The guard against a router added later without it: read off the app's
+    // own stack, so it holds for routers this file has never heard of.
+    it("puts the rollover directly in front of every router below the gate", () => {
+      interface Layer {
+        handle: unknown;
+      }
+      const stack = (buildApp() as unknown as { router: { stack: Layer[] } })
+        .router.stack;
+      const isRouter = (layer: Layer): boolean =>
+        typeof layer.handle === "function" && "stack" in layer.handle;
+
+      const gate = stack.findIndex((layer) => layer.handle === requireAuth);
+      expect(gate).toBeGreaterThan(-1);
+
+      const gated = stack
+        .map((layer, index) => ({ layer, index }))
+        .filter(({ layer, index }) => index > gate && isRouter(layer));
+
+      expect(gated).toHaveLength(GATED_MOUNTS.length);
+      for (const { index } of gated) {
+        expect(stack[index - 1]?.handle).toBe(rollover);
+      }
+      // And nowhere else: one rollover layer per gated router, none on `/api`.
+      expect(stack.filter((layer) => layer.handle === rollover)).toHaveLength(
+        gated.length,
+      );
+    });
   });
 
   it("gates an unknown non-GET /api path but still 404s outside /api", async () => {

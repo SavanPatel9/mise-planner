@@ -14,6 +14,8 @@ import { Summary } from "./Summary";
 const SUMMARY = "/api/summary";
 /** Keyed by method as well as path, like the plan harness. */
 const READ = `GET ${SUMMARY}`;
+/** Where the screen reads the stored zone its "today" is measured in. */
+const SETTINGS = "GET /api/settings";
 
 /**
  * The day the clock is pinned to for every test below, so "today" is a fact
@@ -57,10 +59,17 @@ type Handler = (url: URL) => Promise<Response>;
 type Routes = Record<string, Handler>;
 
 function route(routes: Routes): void {
+  // Unless a test says otherwise, the stored zone is the browser's own, so
+  // the two agree on the day and `TODAY` is today for both.
+  const all: Routes = {
+    [SETTINGS]: storedZone(Intl.DateTimeFormat().resolvedOptions().timeZone),
+    ...routes,
+  };
+
   fetchMock.mockImplementation((input, init) => {
     const url = new URL(String(input), window.location.origin);
     const key = `${init?.method ?? "GET"} ${url.pathname}`;
-    const handler = routes[key];
+    const handler = all[key];
     if (handler === undefined) {
       return Promise.reject(new Error(`unrouted fetch: ${key}`));
     }
@@ -80,6 +89,11 @@ function json(status: number, body: unknown): Handler {
 }
 
 const ok = (body: unknown) => json(200, body);
+
+/** `GET /api/settings` answering with `timezone` as the stored zone. */
+function storedZone(timezone: string): Handler {
+  return json(200, { timezone, timezoneSource: "EXPLICIT" });
+}
 
 /** A request that never reaches the server: what `fetch` itself rejects with. */
 const offline: Handler = () => Promise.reject(new TypeError("Failed to fetch"));
@@ -214,6 +228,15 @@ const dayInput = () => screen.getByLabelText<HTMLInputElement>("Day");
 const previousDay = () => screen.getByRole("button", { name: "Previous day" });
 const nextDay = () => screen.getByRole("button", { name: "Next day" });
 
+/**
+ * Resolves once the screen knows which day is today — the stored zone has
+ * answered — which is when the picker comes alive and the first read goes out.
+ */
+const dayReady = () =>
+  waitFor(() => {
+    expect(dayInput()).toBeEnabled();
+  });
+
 /** Resolves once a day with something on it is drawn. */
 const waitForTable = () => screen.findByRole("table");
 
@@ -246,7 +269,11 @@ describe("Summary load", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.queryByText(NOTHING_HERE)).not.toBeInTheDocument();
     // The screen opens on today, named rather than left to the route's default.
+    await dayReady();
     expect(requestedUrls()).toEqual([`${SUMMARY}?date=${TODAY}`]);
+    expect(
+      within(screen.getByRole("status")).getByText(LOADING),
+    ).toBeInTheDocument();
 
     await act(async () => {
       read.resolve(jsonResponse(200, summary()));
@@ -882,6 +909,7 @@ describe("Summary date picker", () => {
     route({ [READ]: () => read.promise });
 
     render(<Summary />);
+    await dayReady();
     // The mount's own read for today is still out, so the refusal is the only
     // thing the region has to say — nothing from the fetch effect has landed
     // yet to say otherwise.
@@ -908,6 +936,7 @@ describe("Summary date picker", () => {
     route({ [READ]: () => read.promise });
 
     render(<Summary />);
+    await dayReady();
     fireEvent.change(dayInput(), { target: { value: "2026-12-20" } });
     expect(liveRegion()).toHaveTextContent(FUTURE_DATE_NOTICE);
 
@@ -987,6 +1016,7 @@ describe("Summary date picker", () => {
     });
 
     render(<Summary />);
+    await dayReady();
     fireEvent.change(dayInput(), { target: { value: "2026-12-01" } });
     expect(await screen.findByText("Stocktake")).toBeInTheDocument();
 
@@ -1146,5 +1176,171 @@ describe("Summary date picker", () => {
     // opening on today must not pull it into the picker on top of that.
     expect(dayInput()).not.toHaveFocus();
     expect(document.body).toHaveFocus();
+  });
+});
+
+// F10: the server cuts its days by the user's stored zone. A browser sitting
+// in another zone, on the far side of a midnight, names a different day — and
+// the screen used to open on that one.
+describe("Summary's today", () => {
+  const HOUR_MS = 60 * 60 * 1000;
+  /** The UTC date of an instant, which is a fixed-offset zone's local date. */
+  const utcDay = (ms: number): string =>
+    new Date(ms).toISOString().slice(0, 10);
+  const dayAfter = (day: string): string =>
+    utcDay(Date.parse(`${day}T00:00:00.000Z`) + 24 * HOUR_MS);
+
+  /**
+   * Two zones 26 hours apart, so at any instant they are on different
+   * calendar days from each other — and whatever zone this test runs in, at
+   * least one of them is on a different day from the browser's. Neither has
+   * DST, so its local day is plain arithmetic on the instant.
+   */
+  const AHEAD = {
+    zone: "Pacific/Kiritimati",
+    today: utcDay(NOW.getTime() + 14 * HOUR_MS),
+  };
+  const BEHIND = {
+    zone: "Etc/GMT+12",
+    today: utcDay(NOW.getTime() - 12 * HOUR_MS),
+  };
+  const ZONES = [AHEAD, BEHIND];
+
+  const anyDay: Handler = (url) =>
+    Promise.resolve(
+      jsonResponse(200, emptyDay(url.searchParams.get("date") ?? "")),
+    );
+
+  it("is a case the browser's own day gets wrong", () => {
+    expect(ZONES.some(({ today }) => today !== TODAY)).toBe(true);
+  });
+
+  it.each(ZONES)(
+    "opens on the stored zone's day ($zone), not the browser's",
+    async ({ zone, today }) => {
+      route({ [SETTINGS]: storedZone(zone), [READ]: anyDay });
+
+      render(<Summary />);
+      await dayReady();
+
+      expect(dayInput()).toHaveValue(today);
+      await waitFor(() => {
+        expect(liveRegion()).toHaveTextContent(loaded(today));
+      });
+      expect(requestedDates()).toEqual([today]);
+    },
+  );
+
+  it.each(ZONES)(
+    "caps the picker at the stored zone's day ($zone)",
+    async ({ zone, today }) => {
+      route({ [SETTINGS]: storedZone(zone), [READ]: anyDay });
+
+      render(<Summary />);
+      await dayReady();
+
+      expect(dayInput()).toHaveAttribute("max", today);
+      // Today there is the last day there is, whatever the browser thinks.
+      expect(nextDay()).toBeDisabled();
+    },
+  );
+
+  it.each(ZONES)(
+    "clamps a day typed past the stored zone's today ($zone)",
+    async ({ zone, today }) => {
+      route({ [SETTINGS]: storedZone(zone), [READ]: anyDay });
+
+      render(<Summary />);
+      await dayReady();
+      await waitFor(() => {
+        expect(liveRegion()).toHaveTextContent(loaded(today));
+      });
+
+      fireEvent.change(dayInput(), { target: { value: dayAfter(today) } });
+
+      expect(dayInput()).toHaveValue(today);
+      expect(liveRegion()).toHaveTextContent(FUTURE_DATE_NOTICE);
+      expect(requestedDates()).toEqual([today]);
+    },
+  );
+
+  it("reaches the new day in a tab left open past the stored zone's midnight", async () => {
+    const { zone, today } = AHEAD;
+    const tomorrow = dayAfter(today);
+    route({ [SETTINGS]: storedZone(zone), [READ]: anyDay });
+
+    render(<Summary />);
+    await dayReady();
+    expect(nextDay()).toBeDisabled();
+
+    // A day goes by with the tab open. The zone is held; the clock is not.
+    vi.setSystemTime(NOW.getTime() + 24 * HOUR_MS);
+    fireEvent.click(previousDay());
+    fireEvent.click(nextDay());
+    expect(dayInput()).toHaveValue(today);
+
+    expect(nextDay()).toBeEnabled();
+    fireEvent.click(nextDay());
+
+    expect(dayInput()).toHaveValue(tomorrow);
+    expect(dayInput()).toHaveAttribute("max", tomorrow);
+    await waitFor(() => {
+      expect(requestedDates()).toContain(tomorrow);
+    });
+  });
+
+  it("asks for the zone once, and waits for it before reading a day", async () => {
+    const settings = deferred();
+    route({ [SETTINGS]: () => settings.promise, [READ]: anyDay });
+
+    render(<Summary />);
+
+    // No day is guessed at while the zone is out: the screen is loading, in
+    // its one region, and no summary has been asked for.
+    expect(liveRegionCount()).toBe(1);
+    expect(liveRegion()).toHaveTextContent(LOADING);
+    expect(dayInput()).toBeDisabled();
+    expect(requestedDates()).toEqual([]);
+
+    await act(async () => {
+      settings.resolve(
+        jsonResponse(200, { timezone: "UTC", timezoneSource: "EXPLICIT" }),
+      );
+      await settings.promise;
+    });
+    await dayReady();
+
+    const utcToday = utcDay(NOW.getTime());
+    await waitFor(() => {
+      expect(liveRegion()).toHaveTextContent(loaded(utcToday));
+    });
+    expect(requestedDates()).toEqual([utcToday]);
+    expect(liveRegionCount()).toBe(1);
+    expect(
+      fetchMock.mock.calls.filter(([input]) =>
+        String(input).startsWith("/api/settings"),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("measures a stored zone this browser cannot resolve in UTC, as the API does", async () => {
+    route({ [SETTINGS]: storedZone("Mars/Olympus_Mons"), [READ]: anyDay });
+
+    render(<Summary />);
+    await dayReady();
+
+    expect(dayInput()).toHaveValue(utcDay(NOW.getTime()));
+  });
+
+  it("falls back to the browser's day when the zone cannot be read", async () => {
+    route({ [SETTINGS]: offline, [READ]: ok(summary()) });
+
+    render(<Summary />);
+
+    // The screen still opens, on the only day it can name, picker usable.
+    expect(await waitForTable()).toBeInTheDocument();
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(dayInput()).toBeEnabled();
+    expect(requestedDates()).toEqual([TODAY]);
   });
 });

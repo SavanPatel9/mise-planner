@@ -1339,6 +1339,52 @@ describe("getDaySummary", () => {
       });
     });
 
+    // F11: Santiago springs forward at midnight, so 2026-09-06 has no 00:00.
+    // The day begins at the first instant that exists (04:00Z), not an hour
+    // back inside the 5th.
+    it("starts a day with no local midnight at its first instant, 23 hours long", async () => {
+      const h = harness({ timezone: "America/Santiago" });
+
+      await getDaySummary(USER_ID, day("2026-09-06"), h.client);
+
+      const start = new Date("2026-09-06T04:00:00.000Z");
+      const end = new Date("2026-09-07T03:00:00.000Z");
+      expect(h.segments[0]?.where.startedAt).toEqual({ lt: end });
+      expect(h.segments[0]?.where.OR[1]).toEqual({ endedAt: { gt: start } });
+      expect(h.sessionTasks[0]?.where.session.endedAt).toEqual({
+        gte: start,
+        lt: end,
+      });
+    });
+
+    it("ends the day before it at that same instant", async () => {
+      const h = harness({ timezone: "America/Santiago" });
+
+      await getDaySummary(USER_ID, day("2026-09-05"), h.client);
+
+      // No gap and no overlap: the 5th ends where the 6th begins.
+      const start = new Date("2026-09-05T04:00:00.000Z");
+      const end = new Date("2026-09-06T04:00:00.000Z");
+      expect(h.segments[0]?.where.startedAt).toEqual({ lt: end });
+      expect(h.sessionTasks[0]?.where.session.endedAt).toEqual({
+        gte: start,
+        lt: end,
+      });
+    });
+
+    it("asks for 25 hours on a fall-back day", async () => {
+      const h = harness({ timezone: ZONE });
+
+      await getDaySummary(USER_ID, day("2026-11-01"), h.client);
+
+      const start = new Date("2026-11-01T05:00:00.000Z");
+      const end = new Date("2026-11-02T06:00:00.000Z");
+      expect(h.sessionTasks[0]?.where.session.endedAt).toEqual({
+        gte: start,
+        lt: end,
+      });
+    });
+
     it("counts carried-over work by status and defer count, not by day", async () => {
       const h = harness({ timezone: ZONE });
 

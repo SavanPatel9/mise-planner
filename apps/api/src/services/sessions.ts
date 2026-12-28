@@ -1165,8 +1165,9 @@ export async function switchTask(
   // One `Date` for both writes, as in `startSession`: the segment that closes
   // and the one that opens take the same instant, so the pair is contiguous by
   // construction — `previous.endedAt === next.startedAt` — rather than leaving
-  // a millisecond between them that no task can be charged for.
-  const now = new Date();
+  // a millisecond between them that no task can be charged for. `let` because
+  // the instant is floored below, once the open segment's start is known.
+  let now = new Date();
 
   return client.$transaction(async (tx) => {
     const session = await tx.session.findFirst({
@@ -1202,6 +1203,14 @@ export async function switchTask(
     }
 
     if (open !== null) {
+      // The same floor `endSession` applies, here against the segment being
+      // closed: a clock that stepped backwards (an NTP correction) could put
+      // `now` before the open segment began, which would close it before it
+      // started and open its successor overlapping it. Floored once, before
+      // either write, so the pair still shares one instant — the closed
+      // segment is then zero-length, never negative.
+      now = new Date(Math.max(now.getTime(), open.startedAt.getTime()));
+
       // `endedAt: null` repeated in the `where`, and the session's own gate
       // reached through the relation, for the reason `extendSession` gives
       // above: the update re-evaluates its `where` against the rows as they
