@@ -811,6 +811,143 @@ describe("Focus switch", () => {
     );
   });
 
+  const ENDED_ELSEWHERE = "That session was already wrapped up somewhere else.";
+  const pickerRegion = () =>
+    screen.getByRole("region", { name: /tasks for this session/i });
+
+  it("lands on the picker, not on retry copy, when a switch 409s on a session that has ended", async () => {
+    const onEnd = vi.fn();
+    route({
+      // The mount read, then the probe the 409 sets off: nothing is open.
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), noContent),
+      [LIST_TASKS]: ok([task({ id: "t1", title: "Write spec" })]),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus({ onEnd });
+    const tapped = row(/^Sharpen knives/);
+    tapped.focus();
+    fireEvent.click(tapped);
+    await settle();
+    await settle();
+
+    expect(callsTo("GET", ACTIVE)).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(ENDED_ELSEWHERE);
+    expect(
+      screen.queryByText(/couldn't switch tasks/i),
+    ).not.toBeInTheDocument();
+    // The clock went with the session it was counting.
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /tasks for this session/i }),
+    ).toBeInTheDocument();
+    // The row that was tapped is gone; focus is on the picker, not the page.
+    expect(pickerRegion()).toHaveFocus();
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("treats a different session being open as this one having ended", async () => {
+    route({
+      [GET_ACTIVE]: sequence(
+        ok(TWO_TASK_SESSION),
+        ok(session({ id: "s2", tasks: [sessionTask({ title: "Elsewhere" })] })),
+      ),
+      [LIST_TASKS]: ok([]),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(ENDED_ELSEWHERE);
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+  });
+
+  it("adopts the probed session and asks for a retry when a switch 409s on a session still open", async () => {
+    // A genuine lost race: the session is still this one, but it moved on
+    // underneath this screen — another tab extended it and switched tasks.
+    const moved = {
+      ...TWO_TASK_SESSION,
+      plannedMin: 40,
+      openSegment: {
+        id: "seg2",
+        taskId: "t2",
+        startedAt: new Date(NOW).toISOString(),
+        endedAt: null,
+      },
+    };
+    route({
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), ok(moved)),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus();
+    expect(screen.getByText("Planned: 25 minutes.")).toBeInTheDocument();
+
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't switch tasks/i,
+    );
+    expect(screen.queryByText(ENDED_ELSEWHERE)).not.toBeInTheDocument();
+    // Still running, on the probe's copy of it.
+    expect(screen.getByText("Time remaining")).toBeInTheDocument();
+    expect(screen.getByText("Planned: 40 minutes.")).toBeInTheDocument();
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+    expect(onSessionChange).toHaveBeenLastCalledWith(moved);
+  });
+
+  it("asks for a retry, session untouched, when the probe after a switch 409 fails", async () => {
+    route({
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), offline),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't switch tasks/i,
+    );
+    expect(screen.getByText("Time remaining")).toBeInTheDocument();
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+  });
+
+  it("holds every session mutation until the probe after a 409 has answered", async () => {
+    const probe = deferred();
+    route({
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), () => probe.promise),
+      [LIST_TASKS]: ok([]),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    await renderFocus();
+    fireEvent.click(row(/^Sharpen knives/));
+    await settle();
+
+    // Refused, but not yet known why: nothing else may be sent at a session
+    // that may no longer exist.
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeDisabled();
+    fireEvent.click(row(/^Write spec/));
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(1);
+
+    await act(async () => {
+      probe.resolve(new Response(null, { status: 204 }));
+      await probe.promise;
+    });
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(ENDED_ELSEWHERE);
+  });
+
   it("ignores a second tap while a switch is unanswered", async () => {
     const switched = deferred();
     route({
@@ -996,6 +1133,86 @@ describe("Focus extend", () => {
     expect(digits()).toBe("25:00");
     // Released for the retry it just invited.
     expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+  });
+
+  it("lands on the picker, not on retry copy, when an extend 409s on a session that has ended", async () => {
+    const onEnd = vi.fn();
+    route({
+      // The mount read, then the probe the 409 sets off: nothing is open.
+      [GET_ACTIVE]: sequence(
+        ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+        noContent,
+      ),
+      [LIST_TASKS]: ok([task({ id: "t1", title: "Write spec" })]),
+      [extendKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus({ onEnd });
+    const add = screen.getByRole("button", { name: "Add 10 min" });
+    add.focus();
+    fireEvent.click(add);
+    await settle();
+    await settle();
+
+    expect(callsTo("GET", ACTIVE)).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "That session was already wrapped up somewhere else.",
+    );
+    expect(
+      screen.queryByText(/couldn't add the time/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("region", { name: /tasks for this session/i }),
+    ).toHaveFocus();
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("adopts the probed session and asks for a retry when an extend 409s on a session still open", async () => {
+    // A genuine lost race: another tab already extended this same session.
+    const extendedElsewhere = session({ plannedMin: 50, tasks: ONE_TASK });
+    route({
+      [GET_ACTIVE]: sequence(
+        ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+        ok(extendedElsewhere),
+      ),
+      [extendKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't add the time/i,
+    );
+    expect(screen.getByText("Planned: 50 minutes.")).toBeInTheDocument();
+    expect(digits()).toBe("50:00");
+    expect(onSessionChange).toHaveBeenLastCalledWith(extendedElsewhere);
+    // Released for the retry it just invited.
+    expect(screen.getByRole("button", { name: "Add 10 min" })).toBeEnabled();
+  });
+
+  it("asks for a retry, session untouched, when the probe after an extend 409 fails", async () => {
+    route({
+      [GET_ACTIVE]: sequence(
+        ok(session({ plannedMin: 25, tasks: ONE_TASK })),
+        offline,
+      ),
+      [extendKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Add 10 min" }));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't add the time/i,
+    );
+    expect(screen.getByText("Planned: 25 minutes.")).toBeInTheDocument();
   });
 
   it("only disables the step that would pass the 600-minute ceiling", async () => {

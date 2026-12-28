@@ -1,5 +1,5 @@
-import type { BusyIntervalDto, PlanBlockDto } from "@mise/shared";
-import { useId, useState, type FormEvent } from "react";
+import type { BusyIntervalDto, PlanBlockDto, TaskStatus } from "@mise/shared";
+import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import {
   applyTimeInput,
@@ -45,6 +45,19 @@ interface PlanTimelineProps {
 
 const CARD_CLASSES =
   "rounded-md border border-slate-200 bg-white p-3 shadow-sm";
+/** A closed task's block: still there to re-time, no longer a call to action. */
+const CLOSED_CARD_CLASSES =
+  "rounded-md border border-slate-200 bg-slate-50 p-3";
+
+/**
+ * What a closed task's block says in place of its start button — the two
+ * statuses no session can be started on (`DROPPED` covers a task deleted with
+ * session history, which the API converts). Absent for an open task.
+ */
+const CLOSED_LABELS: Partial<Record<TaskStatus, string>> = {
+  DONE: "Done",
+  DROPPED: "Dropped",
+};
 const TIME_INPUT_CLASSES =
   "mt-0.5 rounded-md border border-slate-300 bg-white px-2 py-1 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 aria-[invalid=true]:border-amber-600";
 const FIELD_LABEL_CLASSES = "block text-xs font-medium text-slate-700";
@@ -74,6 +87,10 @@ function spanStyle(geometry: IntervalGeometry): {
  * from here — correct its times, or start a session on it. Holds the two time
  * inputs as view state only; every write goes up through the callbacks, where
  * the validation and the optimistic bookkeeping live.
+ *
+ * A block whose task is closed keeps its times form and loses its start
+ * button: the server refuses a session on a closed task, so the card says
+ * which it is instead of offering a press that cannot work.
  */
 function PlanBlockCard({
   block,
@@ -112,6 +129,30 @@ function PlanBlockCard({
     setEnd(toTimeInputValue(block.scheduledEnd));
   }
 
+  const closedLabel = CLOSED_LABELS[block.status];
+  const closed = closedLabel !== undefined;
+  const closedLabelRef = useRef<HTMLSpanElement>(null);
+  const wasClosed = useRef(closed);
+
+  /**
+   * A block that closes while it is on screen takes its start button with it —
+   * and that button is what the user had just pressed, so focus would drop to
+   * `body`. It lands on the label that replaced the button instead. Only from
+   * `body`/nothing, in case the user moved on while the refresh was in flight.
+   */
+  useEffect(() => {
+    const justClosed = closed && !wasClosed.current;
+    wasClosed.current = closed;
+    if (!justClosed) {
+      return;
+    }
+
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body) {
+      closedLabelRef.current?.focus();
+    }
+  }, [closed]);
+
   const startError = fieldErrors?.["scheduledStart"];
   const endError = fieldErrors?.["scheduledEnd"];
 
@@ -139,11 +180,29 @@ function PlanBlockCard({
     // viewport — the proportional drawing is the day bar above, which holds no
     // content to clip.
     <li>
-      <div className={CARD_CLASSES}>
-        <p className="truncate text-sm font-medium text-slate-900">
+      <div className={closed ? CLOSED_CARD_CLASSES : CARD_CLASSES}>
+        <p
+          className={
+            closed
+              ? "truncate text-sm font-medium text-slate-600"
+              : "truncate text-sm font-medium text-slate-900"
+          }
+        >
           {block.title}
         </p>
         <p className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-600">
+          {/* Said in words, not by the muted card alone. Focusable only from
+              script: it is where focus lands when the start button it
+              replaced goes away. */}
+          {closed ? (
+            <span
+              ref={closedLabelRef}
+              tabIndex={-1}
+              className="rounded border border-slate-300 px-1.5 py-0.5 font-medium text-slate-700"
+            >
+              {closedLabel}
+            </span>
+          ) : null}
           <span>
             {formatTimeRange(block.scheduledStart, block.scheduledEnd)}
           </span>
@@ -216,17 +275,19 @@ function PlanBlockCard({
             </button>
           </form>
 
-          <button
-            type="button"
-            onClick={() => {
-              onStartSession(block);
-            }}
-            disabled={pending}
-            aria-label={`Start session on “${block.title}”`}
-            className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-slate-900"
-          >
-            Start session
-          </button>
+          {closed ? null : (
+            <button
+              type="button"
+              onClick={() => {
+                onStartSession(block);
+              }}
+              disabled={pending}
+              aria-label={`Start session on “${block.title}”`}
+              className="rounded-md bg-slate-900 px-2.5 py-1 text-xs font-medium text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-slate-900"
+            >
+              Start session
+            </button>
+          )}
         </div>
 
         {/* One slot per field, tied to the input it belongs to. */}

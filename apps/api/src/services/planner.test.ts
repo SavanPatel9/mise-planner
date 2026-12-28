@@ -279,6 +279,7 @@ function harness(options: HarnessOptions = {}): Harness {
         project: owner.project,
         estimateMin: owner.estimateMin,
         priority: owner.priority,
+        status: owner.status,
       },
     };
   }
@@ -1033,6 +1034,7 @@ describe("planDay", () => {
           project: "mise",
           estimateMin: 25,
           priority: 1,
+          status: "TODO",
           scheduledStart: iso("09:00"),
           scheduledEnd: iso("09:25"),
           sortOrder: 0,
@@ -1044,6 +1046,7 @@ describe("planDay", () => {
           project: null,
           estimateMin: 20,
           priority: 1,
+          status: "TODO",
           scheduledStart: iso("09:25"),
           scheduledEnd: iso("09:45"),
           sortOrder: 1,
@@ -1108,6 +1111,27 @@ describe("planDay", () => {
       [0, "dump-a", iso("09:00")],
       [1, "dump-b", iso("09:20")],
       [2, "dump-c", iso("09:40")],
+    ]);
+  });
+
+  it("carries each placed task's status onto its block", async () => {
+    const h = harness({
+      tasks: [
+        task("started", {
+          estimateMin: 30,
+          priority: 1,
+          status: "IN_PROGRESS",
+        }),
+        task("untouched", { estimateMin: 30, priority: 2 }),
+      ],
+      free: [gap("09:00", "12:00")],
+    });
+
+    const plan = await planDay(USER_ID, DAY, h.client, h.freeBusy);
+
+    expect(plan.blocks.map((block) => [block.taskId, block.status])).toEqual([
+      ["started", "IN_PROGRESS"],
+      ["untouched", "TODO"],
     ]);
   });
 
@@ -1546,6 +1570,7 @@ describe("getPlan", () => {
               project: true,
               estimateMin: true,
               priority: true,
+              status: true,
             },
           },
         },
@@ -1680,12 +1705,34 @@ describe("getPlan", () => {
       project: "mise",
       estimateMin: 50,
       priority: 1,
+      status: "TODO",
       scheduledStart: iso("09:00"),
       scheduledEnd: iso("09:50"),
       sortOrder: 0,
     });
     // `busy` belongs to Google Calendar, which this read does not call.
     expect(plan?.busy).toEqual([]);
+  });
+
+  it("reports each block's task status as it stands now, closed ones included", async () => {
+    // A block outlives its task being closed: finished in a session, or
+    // dropped (by a PATCH or a converted delete) while it was planned.
+    const h = storedHarness({
+      tasks: [
+        task("fifty", { status: "DONE" }),
+        task("sixty", { status: "DROPPED" }),
+        task("ten", { status: "IN_PROGRESS" }),
+        task("other-open", { userId: OTHER_USER_ID }),
+      ],
+    });
+
+    const plan = await getPlan(USER_ID, DAY, h.client);
+
+    expect(plan?.blocks.map((block) => [block.taskId, block.status])).toEqual([
+      ["fifty", "DONE"],
+      ["sixty", "DROPPED"],
+      ["ten", "IN_PROGRESS"],
+    ]);
   });
 
   it("recomputes overflow as the open tasks this plan did not schedule", async () => {
@@ -1852,6 +1899,7 @@ describe("updatePlanBlock", () => {
           project: owner.project,
           estimateMin: owner.estimateMin,
           priority: owner.priority,
+          status: owner.status,
         },
         plan: { date: (plan as PlanStoreRow).date },
       };
@@ -2075,6 +2123,32 @@ describe("updatePlanBlock", () => {
     expect(h.finds[0]?.tx).toBe(h.updateManys[0]?.tx);
     expect(h.finds[1]?.tx).toBe(h.updateManys[0]?.tx);
     expect(h.transactions()).toBe(1);
+  });
+
+  it("selects the task's status on both reads and returns it on the block", async () => {
+    // A time edit is still allowed on a closed task's block, and its answer
+    // replaces the card: without the status it would turn startable again.
+    const h = baseHarness({ tasks: [task("task-1", { status: "DROPPED" })] });
+
+    const block = await updatePlanBlock(
+      USER_ID,
+      "block-1",
+      { sortOrder: 2 },
+      "UTC",
+      h.client,
+    );
+
+    expect(block.status).toBe("DROPPED");
+    expect(h.finds).toHaveLength(2);
+    for (const find of h.finds) {
+      expect(find.args.select.task.select).toEqual({
+        title: true,
+        project: true,
+        estimateMin: true,
+        priority: true,
+        status: true,
+      });
+    }
   });
 
   it("returns the block as the transaction's read-back states it, not as echoed input", async () => {

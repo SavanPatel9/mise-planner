@@ -46,6 +46,7 @@ const DAY_PLAN = {
       project: null,
       estimateMin: 30,
       priority: 2,
+      status: "TODO",
       scheduledStart: "2026-11-22T14:00:00.000Z",
       scheduledEnd: "2026-11-22T14:30:00.000Z",
       sortOrder: 0,
@@ -747,6 +748,79 @@ describe("App shell navigation", () => {
     expect(main()).toHaveAccessibleName("Focus");
     // …and the shell's own dot describes the session the block opened, which
     // only works because the start is reported up rather than kept there.
+    await waitFor(() => {
+      expect(focusNav()).toHaveAccessibleName(/session active/i);
+    });
+  });
+
+  it("shows where you left off on a session a block opened, without a reload", async () => {
+    // The start response carries `lastNote: null`; the note is only on
+    // `/active`, which answers "none" until the block has opened the session.
+    const started = startedSession();
+    let opened = false;
+    route({
+      [ME]: ok(USER),
+      [PLAN_TODAY]: ok(DAY_PLAN),
+      [SESSIONS]: () => {
+        opened = true;
+        return json(201, started)();
+      },
+      [ACTIVE_SESSION]: () =>
+        opened
+          ? ok({
+              ...started,
+              tasks: started.tasks.map((task) => ({
+                ...task,
+                lastNote: "Stopped at the auth section",
+              })),
+            })()
+          : noContent(),
+    });
+    await renderShell();
+
+    fireEvent.click(planNav());
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^start session on/i }),
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Focus", level: 2 }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Where you left off: Stopped at the auth section"),
+    ).toBeInTheDocument();
+    // The shell's mount read and the one re-read after the start: the focus
+    // screen took the session it was handed and did not read a third time.
+    expect(callsTo(ACTIVE_SESSION)).toHaveLength(2);
+  });
+
+  it("still opens the session a block started when the note re-read fails", async () => {
+    let opened = false;
+    route({
+      [ME]: ok(USER),
+      [PLAN_TODAY]: ok(DAY_PLAN),
+      [SESSIONS]: () => {
+        opened = true;
+        return json(201, startedSession())();
+      },
+      [ACTIVE_SESSION]: () => (opened ? offline() : noContent()),
+    });
+    await renderShell();
+
+    fireEvent.click(planNav());
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^start session on/i }),
+    );
+
+    expect(
+      await screen.findByRole("heading", { name: "Focus", level: 2 }),
+    ).toBeInTheDocument();
+    // The start response is what it runs on: the session, minus its notes.
+    expect(screen.getByText("Time remaining")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Write spec, Working on this now/ }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/^where you left off:/i)).not.toBeInTheDocument();
     await waitFor(() => {
       expect(focusNav()).toHaveAccessibleName(/session active/i);
     });

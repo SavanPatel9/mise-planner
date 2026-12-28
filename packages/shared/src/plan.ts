@@ -1,4 +1,4 @@
-import type { Task, TaskPriority } from "./task.js";
+import type { Task, TaskPriority, TaskStatus } from "./task.js";
 
 /**
  * One time-boxed slot in a day's plan, as the API returns it. `title`,
@@ -6,6 +6,11 @@ import type { Task, TaskPriority } from "./task.js";
  * and carried here so the timeline renders without a second round trip — the
  * same arrangement, and the same caveat, as `SessionTaskDto`: `PlanBlock` stores
  * no snapshot columns, so an edit made elsewhere shows up on the next read.
+ *
+ * `status` is the task's current status, read the same way. A block outlives
+ * its task being closed — finished in a session, or dropped while planned — so
+ * the timeline needs it to tell a block that can still be started from one
+ * that cannot.
  *
  * `scheduledStart`/`scheduledEnd` are instants (ISO strings, never `Date` — the
  * DTO is JSON), while `sortOrder` is the plan's own ordering: the two agree on a
@@ -19,6 +24,7 @@ export interface PlanBlockDto {
   project: string | null;
   estimateMin: number | null;
   priority: TaskPriority;
+  status: TaskStatus;
   scheduledStart: string;
   scheduledEnd: string;
   sortOrder: number;

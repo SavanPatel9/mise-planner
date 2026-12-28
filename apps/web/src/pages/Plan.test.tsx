@@ -29,6 +29,7 @@ const READ_PLAN = `GET ${PLAN_TODAY}`;
 const MAKE_PLAN = `POST ${PLAN_TODAY}`;
 const blockKey = (id: string) => `PATCH ${BLOCKS}/${id}`;
 const START = `POST ${SESSIONS}`;
+const ACTIVE = `GET ${SESSIONS}/active`;
 
 /** The day every fixture sits on, as the API renders `DailyPlan.date`. */
 const DAY = "2026-12-09";
@@ -70,6 +71,7 @@ const SAVE_FAILED = "Couldn't save that time. Please try again.";
 const START_FAILED = "Couldn't start the session. Please try again.";
 const SESSION_RUNNING =
   "A session is already running. Finish that one before starting another.";
+const TASK_CLOSED = "That task is already closed, so it can't be started.";
 const END_BEFORE_START = "End time must be after the start time.";
 
 const fetchMock = vi.fn<typeof fetch>();
@@ -102,6 +104,23 @@ function json(status: number, body: unknown): () => Promise<Response> {
 
 const ok = (body: unknown) => json(200, body);
 const noContent = () => Promise.resolve(new Response(null, { status: 204 }));
+
+/** Answers a route's calls in turn, repeating the last answer after that. */
+function inTurn(
+  ...answers: (() => Promise<Response>)[]
+): () => Promise<Response> {
+  let call = 0;
+
+  return () => {
+    const answer = answers[Math.min(call, answers.length - 1)];
+    call += 1;
+    if (answer === undefined) {
+      throw new Error("no answer given for this route");
+    }
+
+    return answer();
+  };
+}
 
 /** A request that never reaches the server: what `fetch` itself rejects with. */
 const offline = (): Promise<Response> =>
@@ -136,6 +155,7 @@ function block(overrides: Partial<PlanBlockDto> = {}): PlanBlockDto {
     project: "Mise",
     estimateMin: 60,
     priority: 2,
+    status: "TODO",
     scheduledStart: at(9),
     scheduledEnd: at(10),
     sortOrder: 0,
@@ -997,6 +1017,7 @@ describe("Plan start session", () => {
         }),
       ),
       [START]: json(201, started),
+      [ACTIVE]: offline,
     });
 
     const { onSessionStarted, calls } = renderPlan();
@@ -1018,7 +1039,90 @@ describe("Plan start session", () => {
       // already has the session the shell just learned about.
       expect(calls).toEqual(["session", "focus"]);
     });
+    // The `/active` re-read failed, and the session started all the same: the
+    // start response is what gets handed over.
     expect(onSessionStarted).toHaveBeenCalledWith(started);
+  });
+
+  it("hands over the re-read session, which carries the notes the start response lacks", async () => {
+    const started = session();
+    const reread = session({
+      tasks: started.tasks.map((item) => ({
+        ...item,
+        lastNote: "Stopped at the auth section",
+      })),
+    });
+    route({
+      [READ_PLAN]: ok(plan()),
+      [START]: json(201, started),
+      [ACTIVE]: ok(reread),
+    });
+
+    const { onSessionStarted, calls } = renderPlan();
+    await waitForPlan();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    );
+
+    await waitFor(() => {
+      expect(calls).toEqual(["session", "focus"]);
+    });
+    expect(onSessionStarted).toHaveBeenCalledTimes(1);
+    expect(onSessionStarted).toHaveBeenCalledWith(reread);
+  });
+
+  it("hands over the start response when the re-read finds no session", async () => {
+    const started = session();
+    route({
+      [READ_PLAN]: ok(plan()),
+      [START]: json(201, started),
+      [ACTIVE]: noContent,
+    });
+
+    const { onSessionStarted, calls } = renderPlan();
+    await waitForPlan();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    );
+
+    await waitFor(() => {
+      expect(calls).toEqual(["session", "focus"]);
+    });
+    expect(onSessionStarted).toHaveBeenCalledWith(started);
+  });
+
+  it("keeps the block held until the re-read has answered", async () => {
+    const reread = deferred();
+    route({
+      [READ_PLAN]: ok(plan()),
+      [START]: json(201, session()),
+      [ACTIVE]: () => reread.promise,
+    });
+
+    const { calls } = renderPlan();
+    await waitForPlan();
+
+    const start = () =>
+      screen.getByRole("button", { name: startSessionLabel("Write spec") });
+    fireEvent.click(start());
+
+    await waitFor(() => {
+      expect(callsTo("GET", `${SESSIONS}/active`)).toHaveLength(1);
+    });
+    // Started, but not handed over yet: a second press here would be refused.
+    expect(start()).toBeDisabled();
+    expect(calls).toEqual([]);
+
+    await act(async () => {
+      reread.resolve(jsonResponse(200, session()));
+      await reread.promise;
+    });
+
+    await waitFor(() => {
+      expect(calls).toEqual(["session", "focus"]);
+    });
   });
 
   it("clamps a hand-edited block longer than a session may be", async () => {
@@ -1076,7 +1180,9 @@ describe("Plan start session", () => {
   it("offers the way to the running session on a 409", async () => {
     route({
       [READ_PLAN]: ok(plan()),
-      [START]: json(409, { error: "A session is already running" }),
+      [START]: json(409, { error: "Conflict" }),
+      // The probe that tells this 409 from a closed task's.
+      [ACTIVE]: ok(session()),
     });
 
     const { onSessionStarted, onGoToFocus } = renderPlan();
@@ -1143,21 +1249,10 @@ describe("Plan start session", () => {
   });
 
   it("clears the already-running notice on the next attempt", async () => {
-    const answers = [
-      json(409, { error: "A session is already running" }),
-      json(201, session()),
-    ];
-    let call = 0;
     route({
       [READ_PLAN]: ok(plan()),
-      [START]: () => {
-        const answer = answers[Math.min(call, answers.length - 1)];
-        call += 1;
-        if (answer === undefined) {
-          throw new Error("no answer left for POST /api/sessions");
-        }
-        return answer();
-      },
+      [START]: inTurn(json(409, { error: "Conflict" }), json(201, session())),
+      [ACTIVE]: ok(session()),
     });
 
     const { calls } = renderPlan();
@@ -1175,5 +1270,223 @@ describe("Plan start session", () => {
       expect(calls).toEqual(["session", "focus"]);
     });
     expect(screen.queryByText(SESSION_RUNNING)).not.toBeInTheDocument();
+  });
+
+  it("says the task is closed, and turns the block inert, on a 409 with no session open", async () => {
+    route({
+      // The plan as it loaded, then as it stands once the task was finished
+      // somewhere else.
+      [READ_PLAN]: inTurn(
+        ok(plan({ blocks: [block(), block({ id: "b2", title: "Other" })] })),
+        ok(
+          plan({
+            blocks: [
+              block({ status: "DONE" }),
+              block({ id: "b2", title: "Other", scheduledStart: at(11) }),
+            ],
+          }),
+        ),
+      ),
+      [START]: json(409, { error: "Conflict" }),
+      [ACTIVE]: noContent,
+    });
+
+    const { onSessionStarted, onGoToFocus } = renderPlan();
+    await waitForPlan();
+
+    const start = screen.getByRole("button", {
+      name: startSessionLabel("Write spec"),
+    });
+    start.focus();
+    fireEvent.click(start);
+
+    const alert = await screen.findByText(TASK_CLOSED);
+    expect(alert).toHaveAttribute("role", "alert");
+    // Not the running-session notice: there is no session to go to.
+    expect(screen.queryByText(SESSION_RUNNING)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Go to Focus" }),
+    ).not.toBeInTheDocument();
+    expect(onSessionStarted).not.toHaveBeenCalled();
+    expect(onGoToFocus).not.toHaveBeenCalled();
+
+    // The card says so in words and has nothing left to press to start it.
+    expect(card("Write spec").getByText("Done")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: startSessionLabel("Write spec") }),
+    ).not.toBeInTheDocument();
+    // The button the user pressed is gone; focus is on what replaced it, not
+    // dropped to the page.
+    expect(card("Write spec").getByText("Done")).toHaveFocus();
+    expect(timeInput(startLabel("Write spec"))).toBeEnabled();
+
+    // Only the refused block was taken from the re-read: the other card keeps
+    // the times this screen holds for it.
+    expect(timeInput(startLabel("Other")).value).toBe("09:00");
+    expect(
+      screen.getByRole("button", { name: startSessionLabel("Other") }),
+    ).toBeEnabled();
+  });
+
+  it("says the task is closed even when the block cannot be read back", async () => {
+    route({
+      [READ_PLAN]: inTurn(ok(plan()), offline),
+      [START]: json(409, { error: "Conflict" }),
+      [ACTIVE]: noContent,
+    });
+
+    renderPlan();
+    await waitForPlan();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    );
+
+    expect(await screen.findByText(TASK_CLOSED)).toBeInTheDocument();
+    // Its status was never read, so the card is left as it was rather than
+    // guessed closed.
+    expect(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    ).toBeEnabled();
+  });
+
+  it("asks for a retry when the block reads back open after all", async () => {
+    // The session in the way ended between the refusal and the probe.
+    route({
+      [READ_PLAN]: ok(plan()),
+      [START]: json(409, { error: "Conflict" }),
+      [ACTIVE]: noContent,
+    });
+
+    renderPlan();
+    await waitForPlan();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    );
+
+    expect(await screen.findByText(START_FAILED)).toBeInTheDocument();
+    expect(screen.queryByText(TASK_CLOSED)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    ).toBeEnabled();
+  });
+
+  it("falls back to the generic line when the 409's probe fails", async () => {
+    route({
+      [READ_PLAN]: ok(plan()),
+      [START]: json(409, { error: "Conflict" }),
+      [ACTIVE]: offline,
+    });
+
+    renderPlan();
+    await waitForPlan();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+    );
+
+    expect(await screen.findByText(START_FAILED)).toBeInTheDocument();
+    expect(screen.queryByText(SESSION_RUNNING)).not.toBeInTheDocument();
+    expect(screen.queryByText(TASK_CLOSED)).not.toBeInTheDocument();
+    // The probe failed, so nothing was learned: the plan is not read again.
+    expect(callsTo("GET", PLAN_TODAY)).toHaveLength(1);
+  });
+});
+
+describe("Plan closed blocks", () => {
+  it.each([
+    ["DONE", "Done"],
+    ["DROPPED", "Dropped"],
+  ] as const)(
+    "draws a %s task's block with its label and no start button",
+    async (status, label) => {
+      route({
+        [READ_PLAN]: ok(
+          plan({
+            blocks: [
+              block({ status }),
+              block({ id: "b2", taskId: "t2", title: "Still open" }),
+            ],
+          }),
+        ),
+      });
+
+      renderPlan();
+      await waitForPlan();
+
+      // In words, so the state is not the muted card alone.
+      expect(card("Write spec").getByText(label)).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: startSessionLabel("Write spec") }),
+      ).not.toBeInTheDocument();
+      // Its times can still be corrected.
+      expect(timeInput(startLabel("Write spec"))).toBeEnabled();
+      expect(timeInput(endLabel("Write spec"))).toBeEnabled();
+      expect(
+        screen.getByRole("button", { name: saveLabel("Write spec") }),
+      ).toBeEnabled();
+
+      // The open block beside it is as it always was.
+      expect(
+        screen.getByRole("button", { name: startSessionLabel("Still open") }),
+      ).toBeEnabled();
+      expect(card("Still open").queryByText("Done")).not.toBeInTheDocument();
+      expect(card("Still open").queryByText("Dropped")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["TODO", "IN_PROGRESS"] as const)(
+    "leaves a %s task's block startable and unlabelled",
+    async (status) => {
+      route({ [READ_PLAN]: ok(plan({ blocks: [block({ status })] })) });
+
+      renderPlan();
+      await waitForPlan();
+
+      expect(
+        screen.getByRole("button", { name: startSessionLabel("Write spec") }),
+      ).toBeEnabled();
+      expect(card("Write spec").queryByText("Done")).not.toBeInTheDocument();
+      expect(card("Write spec").queryByText("Dropped")).not.toBeInTheDocument();
+    },
+  );
+
+  it("keeps a closed block closed across a saved time edit", async () => {
+    const closed = block({ status: "DROPPED" });
+    route({
+      [READ_PLAN]: ok(plan({ blocks: [closed] })),
+      [blockKey("b1")]: ok({
+        ...closed,
+        scheduledStart: at(10),
+        scheduledEnd: at(11),
+      }),
+    });
+
+    renderPlan();
+    await waitForPlan();
+
+    fireEvent.change(timeInput(startLabel("Write spec")), {
+      target: { value: "10:00" },
+    });
+    fireEvent.change(timeInput(endLabel("Write spec")), {
+      target: { value: "11:00" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: saveLabel("Write spec") }),
+    );
+
+    await waitFor(() => {
+      expect(callsTo("PATCH", `${BLOCKS}/b1`)).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByRole("button", { name: saveLabel("Write spec") }),
+      ).toBeEnabled();
+    });
+    expect(card("Write spec").getByText("Dropped")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: startSessionLabel("Write spec") }),
+    ).not.toBeInTheDocument();
   });
 });

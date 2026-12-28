@@ -1,9 +1,14 @@
-import type { ActiveSessionDto, DayPlanDto, PlanBlockDto } from "@mise/shared";
+import type {
+  ActiveSessionDto,
+  DayPlanDto,
+  PlanBlockDto,
+  TaskStatus,
+} from "@mise/shared";
 import { useEffect, useId, useRef, useState } from "react";
 
 import { ApiRequestError } from "../api/client";
 import { getTodayPlan, planToday, updatePlanBlock } from "../api/plan";
-import { startSession } from "../api/sessions";
+import { getActiveSession, startSession } from "../api/sessions";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
 import { PlanTimeline } from "../components/PlanTimeline";
 import { validateBlockTimes } from "../components/planTimelineGeometry";
@@ -53,6 +58,10 @@ const OVERFLOW_NOTE =
 /** The 409 on start: another session is open, and that one is the truth. */
 const SESSION_RUNNING =
   "A session is already running. Finish that one before starting another.";
+/** The other 409 on start: the block's task was closed after the plan loaded. */
+const TASK_CLOSED = "That task is already closed, so it can't be started.";
+
+const CLOSED_STATUSES: readonly TaskStatus[] = ["DONE", "DROPPED"];
 
 /**
  * The server's own bounds on `plannedMin`, mirrored from
@@ -309,26 +318,75 @@ export function Plan({ onSessionStarted, onGoToFocus }: PlanProps) {
     setSessionRunning(false);
     markPending(block.id);
 
-    void startSession({
-      plannedMin: plannedMinFor(block),
-      taskIds: [block.taskId],
-    })
-      .then((session) => {
+    void (async () => {
+      try {
+        const started = await startSession({
+          plannedMin: plannedMinFor(block),
+          taskIds: [block.taskId],
+        });
+        // The start response carries `lastNote: null` for every task — the
+        // carry note is read on `/active` — and `Focus` takes what it is
+        // handed here as its initial data without reading again. So the
+        // re-read happens before the handoff, as `Focus`'s own start does it,
+        // falling back to the response: the session did start either way.
+        const open = (await getActiveSession().catch(() => null)) ?? started;
         // Reported up before the handoff, so the screen the user lands on
         // already has the session the shell just learned about.
-        onSessionStarted(session);
+        onSessionStarted(open);
         onGoToFocus();
-      })
-      .catch((error: unknown) => {
-        if (error instanceof ApiRequestError && error.status === 409) {
-          setSessionRunning(true);
+      } catch (error: unknown) {
+        if (!(error instanceof ApiRequestError) || error.status !== 409) {
+          setMutationError(
+            mutationErrorCopy(error, RATE_LIMITED, START_FAILED),
+          );
           return;
         }
-        setMutationError(mutationErrorCopy(error, RATE_LIMITED, START_FAILED));
-      })
-      .finally(() => {
+
+        setMutationError(await startConflictCopy(block));
+      } finally {
         clearPending(block.id);
-      });
+      }
+    })();
+  };
+
+  /**
+   * A start is refused with a 409 for two unrelated reasons, and the status
+   * alone does not say which: another session is open, or this block's task
+   * was closed after the plan loaded. `/active` tells them apart, the way
+   * `Focus`'s start does. Answers with the line for the error slot — `null`
+   * for a running session, which has a notice of its own.
+   */
+  const startConflictCopy = async (
+    block: PlanBlockDto,
+  ): Promise<string | null> => {
+    let open: ActiveSessionDto | null;
+    try {
+      open = await getActiveSession();
+    } catch {
+      return START_FAILED;
+    }
+    if (open !== null) {
+      setSessionRunning(true);
+      return null;
+    }
+
+    // No session in the way. The block's status is read back rather than
+    // assumed: a task's status is the server's to say, and the read is also
+    // what turns the card inert. Only this block is taken from it, so a time
+    // edit in flight on another card is not written over.
+    const fresh = await getTodayPlan()
+      .then((plan) => plan?.blocks.find((found) => found.id === block.id))
+      .catch(() => undefined);
+    if (fresh !== undefined) {
+      replaceBlock(fresh);
+      if (!CLOSED_STATUSES.includes(fresh.status)) {
+        // Open after all: the session in the way ended between the refusal
+        // and the probe, so trying again is the right advice.
+        return START_FAILED;
+      }
+    }
+
+    return TASK_CLOSED;
   };
 
   return (

@@ -163,6 +163,7 @@ function fixtureBlock(overrides: Partial<PlanBlockDto> = {}): PlanBlockDto {
     project: "mise",
     estimateMin: 30,
     priority: 2,
+    status: "IN_PROGRESS",
     scheduledStart: "2026-12-08T14:00:00.000Z",
     scheduledEnd: "2026-12-08T14:30:00.000Z",
     sortOrder: 0,

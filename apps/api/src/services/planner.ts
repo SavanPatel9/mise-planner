@@ -89,7 +89,7 @@ type PlannableTaskSelect = typeof PLANNABLE_TASK_SELECT;
 /** The task fields a `PlanBlockDto` carries from the task row. */
 type BlockTaskRow = Pick<
   PlanBlockDto,
-  "title" | "project" | "estimateMin" | "priority"
+  "title" | "project" | "estimateMin" | "priority" | "status"
 >;
 
 const BLOCK_TASK_SELECT = {
@@ -97,13 +97,14 @@ const BLOCK_TASK_SELECT = {
   project: true,
   estimateMin: true,
   priority: true,
+  status: true,
 } satisfies Record<keyof BlockTaskRow, true>;
 
 type BlockTaskSelect = typeof BLOCK_TASK_SELECT;
 
 /**
  * A `PlanBlock`'s own columns as the two reads return them: the DTO's fields
- * minus the four it borrows from the task, with the scheduled instants still
+ * minus the five it borrows from the task, with the scheduled instants still
  * `Date`s.
  */
 type BlockRow = Omit<
@@ -431,6 +432,7 @@ function toPlanBlockDto(row: BlockRow, task: BlockTaskRow): PlanBlockDto {
     project: task.project,
     estimateMin: task.estimateMin,
     priority: task.priority,
+    status: task.status,
     scheduledStart: row.scheduledStart.toISOString(),
     scheduledEnd: row.scheduledEnd.toISOString(),
     sortOrder: row.sortOrder,

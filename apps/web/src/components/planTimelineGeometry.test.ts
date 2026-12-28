@@ -65,6 +65,7 @@ function block(start: string, end: string, id = "b1"): PlanBlockDto {
     project: null,
     estimateMin: null,
     priority: 2,
+    status: "TODO",
     scheduledStart: start,
     scheduledEnd: end,
     sortOrder: 0,

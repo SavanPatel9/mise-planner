@@ -65,7 +65,10 @@ const RATE_LIMITED =
   "Too many requests right now — give it a moment and try again.";
 const NO_TASKS_PICKED = "Pick at least one task to work through.";
 const NOTHING_OPEN = "Nothing open to work on — add a task on Today first.";
-/** The 409 on end: the session is gone, and that is all there is to say. */
+/**
+ * The 409 on end, and on a switch or an extend once `/active` confirms it: the
+ * session is gone, and that is all there is to say.
+ */
 const ENDED_ELSEWHERE = "That session was already wrapped up somewhere else.";
 
 /**
@@ -241,7 +244,8 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   // Whether the countdown has run out, as the Timer reports it: what turns the
   // finish button prominent. Nothing opens the dialog but a click.
   const [expired, setExpired] = useState(false);
-  // Set by the 409 on end, so the picker can say why the session vanished.
+  // Set by a 409 that found the session already ended, so the picker can say
+  // why it vanished.
   const [endedElsewhere, setEndedElsewhere] = useState(false);
   // Where "now" is for the extend buttons' disabled state. Pre-expiry the
   // prospective totals read only `plannedMin`, so this can sit still — stale,
@@ -254,6 +258,11 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   // skip its fetch without taking a changing prop as a dependency.
   const initialSession = useRef(session);
   const sessionRef = useRef<HTMLElement>(null);
+  const pickerRef = useRef<HTMLElement>(null);
+  // Raised when a switch or an extend finds the session dead: the control the
+  // user pressed is about to unmount with the rest of the running session, so
+  // the effect below lands focus on the picker that replaces it.
+  const focusPickerNext = useRef(false);
   // Which screen the user was last shown, so focus only follows the
   // setup-to-active handoff below.
   const shownStatus = useRef<LoadState["status"]>(load.status);
@@ -321,6 +330,16 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
 
     if (previous === "setup" && load.status === "active") {
       sessionRef.current?.focus();
+    }
+
+    if (load.status === "setup" && focusPickerNext.current) {
+      focusPickerNext.current = false;
+      // Only from `body`/nothing, in case the user moved on (to the nav, say)
+      // while the probe was out.
+      const focused = document.activeElement;
+      if (focused === null || focused === document.body) {
+        pickerRef.current?.focus();
+      }
     }
   }, [load.status]);
 
@@ -425,6 +444,69 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
     })();
   };
 
+  /**
+   * Lands the screen back on the picker once a session is over — ended here,
+   * or found already ended somewhere else, which `alreadyEnded` is what makes
+   * the picker say.
+   */
+  const settleOnPicker = async (alreadyEnded: boolean) => {
+    // The session is over either way, so the picker's tasks are read
+    // again: their statuses are what the outcomes just changed. A failed
+    // read is not worth keeping the dialog open for — an empty picker
+    // still tells the truth that no session is running.
+    const tasks = await listTasks().catch(() => []);
+    setEndedElsewhere(alreadyEnded);
+    setEndOpen(false);
+    // The bell belonged to the session that just ended: left standing, the
+    // next session's first render would offer to finish a fresh clock.
+    setExpired(false);
+    // The picks belonged to it too, and the outcomes just taken may have
+    // closed some of those tasks: kept, a task now filtered out of the
+    // picker would still be in the next start's `taskIds`, with no row left
+    // to unpick it from.
+    setPicked([]);
+    setLoad({
+      status: "setup",
+      tasks: tasks.filter((task) => OPEN_STATUSES.includes(task.status)),
+    });
+    // The session has settled; the effect above has already reported the
+    // open session as null.
+    onEnd?.();
+  };
+
+  /**
+   * What a refused switch or extend comes to. A 409 on either means the
+   * session was not open to change, which is usually not a race to retry: it
+   * ended in another tab, or the daily rollover closed it as abandoned while
+   * this screen sat open. `/active` says which. Gone (or replaced by another
+   * session) is the end handler's "ended elsewhere" landing; still this
+   * session is a genuine lost race, so the probe's copy of it becomes the
+   * screen's and the retry line stands. Everything else, a failed probe
+   * included, is the retry line alone.
+   */
+  const resolveMutationFailure = async (
+    current: ActiveSessionDto,
+    error: unknown,
+    fallback: string,
+  ) => {
+    if (error instanceof ApiRequestError && error.status === 409) {
+      const probe = await getActiveSession().then(
+        (open) => ({ open }),
+        () => null,
+      );
+      if (probe !== null) {
+        if (probe.open === null || probe.open.id !== current.id) {
+          focusPickerNext.current = true;
+          await settleOnPicker(true);
+          return;
+        }
+        setLoad({ status: "active", session: probe.open });
+      }
+    }
+
+    setMutationError(mutationErrorCopy(error, fallback));
+  };
+
   const handleSwitch = (
     current: ActiveSessionDto,
     taskId: string,
@@ -447,9 +529,11 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
       .then((updated) => {
         setLoad({ status: "active", session: updated });
       })
-      .catch((error: unknown) => {
-        setMutationError(mutationErrorCopy(error, SWITCH_FAILED));
-      })
+      // Returned, so the guard below is not released until the probe a 409
+      // sets off has answered.
+      .catch((error: unknown) =>
+        resolveMutationFailure(current, error, SWITCH_FAILED),
+      )
       .finally(() => {
         setSwitchingTo(null);
         setPending(null);
@@ -474,9 +558,9 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
       .then((updated) => {
         setLoad({ status: "active", session: updated });
       })
-      .catch((error: unknown) => {
-        setMutationError(mutationErrorCopy(error, EXTEND_FAILED));
-      })
+      .catch((error: unknown) =>
+        resolveMutationFailure(current, error, EXTEND_FAILED),
+      )
       .finally(() => {
         setPending(null);
       });
@@ -514,28 +598,7 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
           alreadyEnded = true;
         }
 
-        // The session is over either way, so the picker's tasks are read
-        // again: their statuses are what the outcomes just changed. A failed
-        // read is not worth keeping the dialog open for — an empty picker
-        // still tells the truth that no session is running.
-        const tasks = await listTasks().catch(() => []);
-        setEndedElsewhere(alreadyEnded);
-        setEndOpen(false);
-        // The bell belonged to the session that just ended: left standing, the
-        // next session's first render would offer to finish a fresh clock.
-        setExpired(false);
-        // The picks belonged to it too, and the outcomes just taken may have
-        // closed some of those tasks: kept, a task now filtered out of the
-        // picker would still be in the next start's `taskIds`, with no row left
-        // to unpick it from.
-        setPicked([]);
-        setLoad({
-          status: "setup",
-          tasks: tasks.filter((task) => OPEN_STATUSES.includes(task.status)),
-        });
-        // The session has settled; the effect above has already reported the
-        // open session as null.
-        onEnd?.();
+        await settleOnPicker(alreadyEnded);
       } catch (error: unknown) {
         // Inside the dialog, which stays open with every answer intact: the
         // next submit is the retry.
@@ -617,7 +680,11 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
 
       {load.status === "setup" ? (
         <form onSubmit={handleStart} className="mt-6">
+          {/* Focusable from script only: where focus lands when a session
+              found dead takes the control the user pressed away with it. */}
           <section
+            ref={pickerRef}
+            tabIndex={-1}
             aria-labelledby={`${fieldId}-tasks`}
             className="rounded-md border border-slate-200 bg-white p-4"
           >
