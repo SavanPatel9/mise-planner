@@ -1017,7 +1017,7 @@ derived-clock discipline.
 
 ---
 
-## M8 — Hardening (final-audit findings; drafted and approved 2026-12-28; all four tasks merged 2026-12-28; live-checked 2026-12-28 except the overnight stale-session close and F10; deploy pending)
+## M8 — Hardening (final-audit findings; drafted and approved 2026-12-28; all four tasks merged 2026-12-28; live-checked 2026-12-28 except the overnight stale-session close and F10; deployed to production 2026-12-28 at `ec4b81e` — build clean, no pending migrations, health 200, every gated route 401 unauthenticated)
 
 Fixes F1–F14 from the final audit. Policy decisions baked in below were
 recommended by the audit master agent; Savan vetoes at the gate. Sequential
