@@ -1072,7 +1072,9 @@ T1→T4; T3 and T4's web half could later run parallel to API work if split.
     never logs the email; rollover remains single-increment and
     non-blocking on failure.
 
-- [ ] **M8-T3 — Plan→Focus handoff fixes (web + small API) [dispatch: paste]**
+- [x] **M8-T3 — Plan→Focus handoff fixes (web + small API) [dispatch: paste]** — done 2026-12-28, merged to main as `8859f08` (fast-forward). Gate on main: typecheck, lint and format clean; API 1072 and web 415 tests green. Live check, signed-in browser against the dev stack: **F9 verified** (session ended elsewhere, then a task switch and, separately, "Add 10 min" each land on the picker with "That session was already wrapped up somewhere else.", no timer, focus on the picker). **F6 and F7 not yet live-checked** — they need a day plan, and plan generation answered 503 because the dev Google Calendar grant had expired (sign out and in again, then re-run).
+  - deviations: closed blocks keep only the time edit and Save (PlanTimeline has no remove control; none was added); a start 409 with no session open whose block reads back still open shows the generic retry line; the Focus picker section gained `tabIndex={-1}` so focus can land there after a dead-session 409.
+  - copy added: "That task is already closed, so it can't be started."; block labels "Done" / "Dropped".
   - fixes: F6, F7, F9
   - depends-on: M8-T1 (task status semantics settled)
   - files: `apps/api/src/services/planner.ts` (+shared `plan.ts`: block task status), `apps/web/src/pages/Plan.tsx`, `apps/web/src/pages/Focus.tsx`, `apps/web/src/App.tsx`, tests
