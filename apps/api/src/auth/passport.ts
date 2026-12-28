@@ -224,7 +224,29 @@ export function configurePassport(): void {
 
         // A session outliving its user is not a crash: `false` clears
         // `req.user` and the request continues unauthenticated.
-        done(null, user ?? false);
+        //
+        // A session outliving its place on the allowlist gets the same answer.
+        // The verify callback only guards sign-in, so without this re-check a
+        // cookie issued before an address was removed from `ALLOWED_EMAILS`
+        // would keep working for its full 30 days. `isAllowed` re-reads the
+        // env on every call, so this is evaluated per request, and it fails
+        // safe: an unset, empty or all-blank list allows nobody — which now
+        // signs the owner out of a misconfigured deploy instead of only
+        // blocking the next sign-in. That is intended; closed is the safe
+        // side to fail on.
+        //
+        // On `false`, Passport's session strategy deletes the login from the
+        // session, which makes express-session rewrite the row without it at
+        // the end of the response: the cookie stays, as an anonymous session,
+        // and cannot authenticate again even if the address is re-listed. The
+        // session is not destroyed here because that strategy dereferences
+        // `req.session.passport` right after this callback answers, and
+        // `req.session.destroy()` removes `req.session` — a TypeError, not a
+        // 401.
+        //
+        // Nothing is logged: any line worth writing here would name the
+        // address, the list, or the user.
+        done(null, user !== null && isAllowed(user.email) ? user : false);
       } catch (error) {
         done(
           error instanceof Error ? error : new Error("session lookup failed"),

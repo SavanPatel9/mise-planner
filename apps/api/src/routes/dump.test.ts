@@ -278,6 +278,9 @@ async function signedInApp(
 describe("the dump router", () => {
   beforeEach(() => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
+    // `deserializeUser` re-checks the allowlist on every request, so the
+    // signed-in fixture has to be on it or every gated route answers 401.
+    vi.stubEnv("ALLOWED_EMAILS", "chef-a@example.com,chef-b@example.com");
     vi.stubEnv("GOOGLE_CLIENT_ID", "test-client-id");
     vi.stubEnv("GOOGLE_CLIENT_SECRET", "test-client-secret");
     vi.stubEnv(

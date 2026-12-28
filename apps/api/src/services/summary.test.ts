@@ -91,17 +91,32 @@ function block(taskId: string, start: string, end: string): SummaryBlockRow {
   };
 }
 
-/** `endedAt` null is the one open segment of a still-running session. */
+/**
+ * `endedAt` null is the one open segment of a still-running session.
+ *
+ * `session` is the segment's session, for its planned end. Left out, it is a
+ * session that began with this segment and was planned for 25 minutes — so its
+ * planned end falls on the segment's own day, and the cases that are not about
+ * the planned end do not have to mention it.
+ */
 function segment(
   taskId: string,
   startedAt: string,
   endedAt: string | null,
+  session: { startedAt: string; plannedMin: number } = {
+    startedAt,
+    plannedMin: 25,
+  },
 ): SummarySegmentRow {
   return {
     taskId,
     startedAt: new Date(startedAt),
     endedAt: endedAt === null ? null : new Date(endedAt),
     task: { title: `${taskId} title` },
+    session: {
+      startedAt: new Date(session.startedAt),
+      plannedMin: session.plannedMin,
+    },
   };
 }
 
@@ -255,17 +270,188 @@ describe("aggregateDaySummary", () => {
 
     it("stays at zero for a day that has not started yet", () => {
       // A future window with an open segment: both clips cross, and the guard
-      // is what keeps the subtraction from going negative.
+      // is what keeps the subtraction from going negative. The session is
+      // planned across midnight (13:45 local plus twelve hours), so tomorrow
+      // begins before its planned end and the segment is still read at all.
       const summary = aggregateDaySummary(
         rows({
-          segments: [segment("task-open", "2026-12-09T19:45:00.000Z", null)],
+          segments: [
+            segment("task-open", "2026-12-09T19:45:00.000Z", null, {
+              startedAt: "2026-12-09T19:45:00.000Z",
+              plannedMin: 720,
+            }),
+          ],
         }),
-        windowFor("2026-12-20"),
+        windowFor("2026-12-10"),
         new Date("2026-12-09T20:30:00.000Z"),
       );
 
       expect(taskRow(summary, "task-open").actualMin).toBe(0);
       expect(summary.totals.actual).toBe(0);
+    });
+  });
+
+  // F5: a session that is never ended keeps one open segment forever, and the
+  // read matches it on every later day. Without a lower bound each of those
+  // days was credited in full — 1440 minutes a day, indefinitely.
+  describe("an open segment past its session's planned end", () => {
+    /** Monday 09:00 in Chicago, planned for 25 minutes, never ended. */
+    const ABANDONED = segment(
+      "task-abandoned",
+      "2026-12-07T15:00:00.000Z",
+      null,
+    );
+    /** Wednesday afternoon: two local midnights after the session began. */
+    const LATER = new Date("2026-12-09T23:00:00.000Z");
+
+    it("leaves the day the session started reading as it always did", () => {
+      const summary = aggregateDaySummary(
+        rows({ segments: [ABANDONED] }),
+        windowFor("2026-12-07"),
+        LATER,
+      );
+
+      // 09:00 to local midnight: the existing clamp to the day's end, which
+      // this bound does not touch — Monday begins before the planned end.
+      expect(taskRow(summary, "task-abandoned").actualMin).toBe(900);
+      expect(summary.totals.actual).toBe(900);
+    });
+
+    it.each(["2026-12-08", "2026-12-09"])(
+      "contributes nothing to %s, and no row either",
+      (date) => {
+        const summary = aggregateDaySummary(
+          rows({ segments: [ABANDONED] }),
+          windowFor(date),
+          LATER,
+        );
+
+        // Not a zero-minute row: the task was not worked on this day, and the
+        // abandoned segment is its only trace here.
+        expect(summary.tasks).toEqual([]);
+        expect(summary.totals).toEqual({ planned: 0, actual: 0, unplanned: 0 });
+      },
+    );
+
+    it("still counts on the day after, for a session planned across midnight", () => {
+      // 23:50 Monday, planned for 50 minutes: the planned end is 00:40 on
+      // Tuesday, so Tuesday begins before it.
+      const acrossMidnight = segment(
+        "task-late",
+        "2026-12-08T05:50:00.000Z",
+        null,
+      );
+      acrossMidnight.session.plannedMin = 50;
+
+      const monday = aggregateDaySummary(
+        rows({ segments: [acrossMidnight] }),
+        windowFor("2026-12-07"),
+        LATER,
+      );
+      const tuesday = aggregateDaySummary(
+        rows({ segments: [acrossMidnight] }),
+        windowFor("2026-12-08"),
+        LATER,
+      );
+      const wednesday = aggregateDaySummary(
+        rows({ segments: [acrossMidnight] }),
+        windowFor("2026-12-09"),
+        LATER,
+      );
+
+      expect(taskRow(monday, "task-late").actualMin).toBe(10);
+      // Exactly as before on the one later day that begins inside the plan:
+      // clipped to the window, the open end clamped to the day's end.
+      expect(taskRow(tuesday, "task-late").actualMin).toBe(1440);
+      // And nothing on the day after that.
+      expect(wednesday.tasks).toEqual([]);
+      expect(wednesday.totals.actual).toBe(0);
+    });
+
+    it("treats a day that begins exactly at the planned end as past it", () => {
+      // 23:35 Monday plus 25 minutes is Tuesday's own midnight.
+      const summary = aggregateDaySummary(
+        rows({
+          segments: [segment("task-edge", "2026-12-08T05:35:00.000Z", null)],
+        }),
+        windowFor("2026-12-08"),
+        LATER,
+      );
+
+      expect(summary.tasks).toEqual([]);
+    });
+
+    it("counts a running session to now, as before", () => {
+      // Started twenty minutes ago today; a long way inside its own day.
+      const summary = aggregateDaySummary(
+        rows({
+          segments: [segment("task-running", "2026-12-09T22:40:00.000Z", null)],
+        }),
+        windowFor(DAY),
+        LATER,
+      );
+
+      expect(taskRow(summary, "task-running").actualMin).toBe(20);
+    });
+
+    it("counts a running session to now after it has overrun its plan", () => {
+      // 25 planned, 80 minutes in: an overrun on its own day is still time
+      // spent — the bound is about later days, not about the plan's length.
+      const summary = aggregateDaySummary(
+        rows({
+          segments: [segment("task-overrun", "2026-12-09T21:40:00.000Z", null)],
+        }),
+        windowFor(DAY),
+        LATER,
+      );
+
+      expect(taskRow(summary, "task-overrun").actualMin).toBe(80);
+    });
+
+    it("leaves a closed segment alone, however old its session's plan", () => {
+      // The session was planned to end on Monday; this segment was really
+      // worked on Tuesday morning and closed. Its own `endedAt` bounds it.
+      const summary = aggregateDaySummary(
+        rows({
+          segments: [
+            segment(
+              "task-closed",
+              "2026-12-08T15:00:00.000Z",
+              "2026-12-08T15:30:00.000Z",
+              { startedAt: "2026-12-07T15:00:00.000Z", plannedMin: 25 },
+            ),
+          ],
+        }),
+        windowFor("2026-12-08"),
+        LATER,
+      );
+
+      expect(taskRow(summary, "task-closed").actualMin).toBe(30);
+    });
+
+    it("keeps a planned task's row when its abandoned segment is dropped", () => {
+      const summary = aggregateDaySummary(
+        rows({
+          plan: {
+            blocks: [
+              block(
+                "task-abandoned",
+                "2026-12-09T15:00:00.000Z",
+                "2026-12-09T15:30:00.000Z",
+              ),
+            ],
+          },
+          segments: [ABANDONED],
+        }),
+        windowFor(DAY),
+        LATER,
+      );
+
+      // The block is what puts the task on Wednesday; the segment adds nothing.
+      expect(taskRow(summary, "task-abandoned")).toMatchObject({
+        plannedMin: 30,
+        actualMin: 0,
+      });
     });
   });
 
@@ -635,6 +821,107 @@ describe("aggregateDaySummary", () => {
         },
       ]);
       expect(summary.totals).toEqual({ planned: 0, actual: 0, unplanned: 0 });
+    });
+  });
+
+  // A session the rollover closed on the user's behalf has `SessionTask` rows
+  // with no outcome and no note. They are rows, but they are not reports.
+  describe("a task also held by a session nobody reported on", () => {
+    const NOW = new Date("2026-12-10T17:00:00.000Z");
+    const MORNING = "2026-12-09T16:00:00.000Z";
+    const AFTERNOON = "2026-12-09T21:00:00.000Z";
+    /** Ended by the user in the morning: partial, with where it was left. */
+    const REPORTED = outcome(
+      "task-shadowed",
+      "PARTIAL",
+      "stuck on the join",
+      MORNING,
+    );
+    /** Picked up again after lunch, abandoned, closed by the rollover. */
+    const AUTO_CLOSED = outcome("task-shadowed", null, null, AFTERNOON);
+
+    it("keeps the recorded outcome and note, though the other session ended later", () => {
+      // Both orders: the read returns latest-ended first, but the rule must
+      // not depend on which row the loop happens to meet first.
+      for (const sessionTasks of [
+        [AUTO_CLOSED, REPORTED],
+        [REPORTED, AUTO_CLOSED],
+      ]) {
+        const summary = aggregateDaySummary(
+          rows({ sessionTasks }),
+          windowFor(DAY),
+          NOW,
+        );
+
+        expect(taskRow(summary, "task-shadowed")).toMatchObject({
+          outcome: "PARTIAL",
+          note: "stuck on the join",
+        });
+      }
+    });
+
+    it("still counts a DONE that an unreported session followed", () => {
+      const summary = aggregateDaySummary(
+        rows({
+          sessionTasks: [
+            AUTO_CLOSED,
+            outcome("task-shadowed", "DONE", null, MORNING),
+          ],
+        }),
+        windowFor(DAY),
+        NOW,
+      );
+
+      expect(taskRow(summary, "task-shadowed").outcome).toBe("DONE");
+      expect(summary.counts.completed).toBe(1);
+    });
+
+    it("lets the later of two recorded outcomes win, around an unreported one", () => {
+      const evening = outcome(
+        "task-shadowed",
+        "DONE",
+        null,
+        "2026-12-09T23:00:00.000Z",
+      );
+
+      for (const sessionTasks of [
+        [evening, AUTO_CLOSED, REPORTED],
+        [REPORTED, AUTO_CLOSED, evening],
+      ]) {
+        const summary = aggregateDaySummary(
+          rows({ sessionTasks }),
+          windowFor(DAY),
+          NOW,
+        );
+
+        // Latest-wins among the recorded rows, wholesale as before: the
+        // evening's DONE carries no note, so the morning's is not kept.
+        expect(taskRow(summary, "task-shadowed")).toMatchObject({
+          outcome: "DONE",
+          note: null,
+        });
+      }
+    });
+
+    it("shows null for a task whose only rows are unreported", () => {
+      const summary = aggregateDaySummary(
+        rows({
+          sessionTasks: [
+            AUTO_CLOSED,
+            outcome("task-shadowed", null, null, MORNING),
+          ],
+        }),
+        windowFor(DAY),
+        NOW,
+      );
+
+      // Still a row — the task was in a session that ended today — with
+      // nothing to say about how it went.
+      expect(taskRow(summary, "task-shadowed")).toMatchObject({
+        outcome: null,
+        note: null,
+      });
+      expect(summary.counts.completed).toBe(0);
     });
   });
 
@@ -1083,6 +1370,44 @@ describe("getDaySummary", () => {
         select: { title: true },
       });
       expect(h.all()).toHaveLength(5);
+    });
+
+    it("reads each segment's session for its planned end, still scoped by user", async () => {
+      const h = harness({ timezone: ZONE });
+
+      await getDaySummary(USER_ID, day(DAY), h.client);
+
+      // Whole-select equality: the two columns the planned end is computed
+      // from ride along with the segment, and nothing else of the session does.
+      expect(h.segments[0]?.select).toEqual({
+        taskId: true,
+        startedAt: true,
+        endedAt: true,
+        task: { select: { title: true } },
+        session: { select: { startedAt: true, plannedMin: true } },
+      });
+      // The bound is applied in the aggregate, not here: the `where` keeps its
+      // user scope and gains no condition on the session's plan.
+      expect(h.segments[0]?.where.session).toEqual({ userId: USER_ID });
+    });
+
+    it("applies the planned-end bound to what the read returns", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date("2026-12-09T23:00:00.000Z"));
+      const h = harness({
+        timezone: ZONE,
+        rows: {
+          // Monday's abandoned session, matched by Wednesday's read.
+          segments: [
+            segment("task-abandoned", "2026-12-07T15:00:00.000Z", null),
+          ],
+        },
+      });
+
+      const summary = await getDaySummary(USER_ID, day(DAY), h.client);
+
+      expect(summary.tasks).toEqual([]);
+      expect(summary.totals.actual).toBe(0);
     });
   });
 

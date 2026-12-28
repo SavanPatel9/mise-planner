@@ -16,6 +16,8 @@ vi.mock("@mise/db", () => ({
   prisma: {
     user: { findUnique: db.transaction, updateMany: db.transaction },
     task: { updateMany: db.transaction },
+    session: { findMany: db.transaction, updateMany: db.transaction },
+    sessionSegment: { findMany: db.transaction, updateMany: db.transaction },
     $transaction: db.transaction,
   },
 }));
@@ -32,6 +34,19 @@ const OTHER_USER_ID = "user-cuid-m3t3-other";
 type ReadArgs = Parameters<RolloverTransactionClient["user"]["findUnique"]>[0];
 type ClaimArgs = Parameters<RolloverTransactionClient["user"]["updateMany"]>[0];
 type DeferArgs = Parameters<RolloverTransactionClient["task"]["updateMany"]>[0];
+/** And the four the stale-session close adds. */
+type FindSessionsArgs = Parameters<
+  RolloverTransactionClient["session"]["findMany"]
+>[0];
+type StampSessionArgs = Parameters<
+  RolloverTransactionClient["session"]["updateMany"]
+>[0];
+type FindSegmentsArgs = Parameters<
+  RolloverTransactionClient["sessionSegment"]["findMany"]
+>[0];
+type CloseSegmentsArgs = Parameters<
+  RolloverTransactionClient["sessionSegment"]["updateMany"]
+>[0];
 
 /**
  * The UTC midnight that stands for a calendar date, which is how Prisma reads
@@ -123,6 +138,53 @@ function applyDefer(args: DeferArgs, tasks: TaskRow[]): number {
   return matched.length;
 }
 
+interface SessionRow {
+  id: string;
+  userId: string;
+  plannedMin: number;
+  startedAt: Date;
+  endedAt: Date | null;
+}
+
+interface SegmentRow {
+  id: string;
+  sessionId: string;
+  startedAt: Date;
+  endedAt: Date | null;
+}
+
+/** The rows a test seeds the session tables with. Both default to empty. */
+interface StoredSessions {
+  sessions?: SessionRow[];
+  segments?: SegmentRow[];
+}
+
+/** One statement of the stale-session close, in the order it ran. */
+type SessionStatement =
+  | { name: "findSessions"; args: FindSessionsArgs }
+  | { name: "stampSession"; args: StampSessionArgs }
+  | { name: "findSegments"; args: FindSegmentsArgs }
+  | { name: "closeSegments"; args: CloseSegmentsArgs };
+
+/**
+ * The session half of a transaction double for the tests that are not about
+ * sessions: no session is ever open, so the close reads once and writes
+ * nothing.
+ */
+const NO_SESSIONS: Pick<
+  RolloverTransactionClient,
+  "session" | "sessionSegment"
+> = {
+  session: {
+    findMany: () => Promise.resolve([]),
+    updateMany: () => Promise.resolve({ count: 0 }),
+  },
+  sessionSegment: {
+    findMany: () => Promise.resolve([]),
+    updateMany: () => Promise.resolve({ count: 0 }),
+  },
+};
+
 /** One recorded statement: its arguments and the client it ran on. */
 interface Recorded<A> {
   args: A;
@@ -141,6 +203,14 @@ interface Harness {
   order: ("claim" | "defer")[];
   /** The same, with the zone read included — `order`'s three-statement form. */
   trace: ("read" | "claim" | "defer")[];
+  /** The fake session tables, mutated by the close the way Postgres would. */
+  sessions: SessionRow[];
+  segments: SegmentRow[];
+  /**
+   * The stale-session close's statements, in order, each with the client it
+   * ran on. Kept out of `order` and `trace`, which stay the rollover's own.
+   */
+  sessionStatements: (SessionStatement & { tx: RolloverTransactionClient })[];
   transactions: () => number;
 }
 
@@ -155,10 +225,25 @@ interface Harness {
  *
  * `timeZone` is the stored `User.timezone` the rollover reads first; it
  * defaults to UTC, which is also the column default.
+ *
+ * The session statements are evaluated against `stored` the same way the claim
+ * is evaluated against the user row: each `where` is applied to the rows, so a
+ * condition that is missing shows up as a row that should not have matched.
  */
-function harness(lastRolloverOn: Date | null, timeZone = "UTC"): Harness {
+function harness(
+  lastRolloverOn: Date | null,
+  timeZone = "UTC",
+  stored: StoredSessions = {},
+): Harness {
   const user: UserRow = { id: USER_ID, timezone: timeZone, lastRolloverOn };
   const tasks = taskTable();
+  const sessions = stored.sessions ?? [];
+  const segments = stored.segments ?? [];
+  const sessionStatements: Harness["sessionStatements"] = [];
+
+  /** A segment has no `userId`; it reaches the user through its session. */
+  const ownerOf = (segment: SegmentRow): string | undefined =>
+    sessions.find((session) => session.id === segment.sessionId)?.userId;
   const reads: Recorded<ReadArgs>[] = [];
   const claims: Recorded<ClaimArgs>[] = [];
   const defers: Recorded<DeferArgs>[] = [];
@@ -203,6 +288,73 @@ function harness(lastRolloverOn: Date | null, timeZone = "UTC"): Harness {
             return Promise.resolve({ count: applyDefer(args, tasks) });
           },
         },
+        session: {
+          findMany: (args) => {
+            sessionStatements.push({ name: "findSessions", args, tx });
+
+            return Promise.resolve(
+              sessions
+                .filter(
+                  (session) =>
+                    session.userId === args.where.userId &&
+                    session.endedAt === args.where.endedAt &&
+                    session.startedAt.getTime() <
+                      args.where.startedAt.lt.getTime(),
+                )
+                .map(({ id, plannedMin, startedAt }) => ({
+                  id,
+                  plannedMin,
+                  startedAt,
+                })),
+            );
+          },
+          updateMany: (args) => {
+            sessionStatements.push({ name: "stampSession", args, tx });
+            const matched = sessions.filter(
+              (session) =>
+                session.id === args.where.id &&
+                session.userId === args.where.userId &&
+                session.endedAt === args.where.endedAt,
+            );
+            for (const session of matched) {
+              session.endedAt = args.data.endedAt;
+            }
+
+            return Promise.resolve({ count: matched.length });
+          },
+        },
+        sessionSegment: {
+          findMany: (args) => {
+            sessionStatements.push({ name: "findSegments", args, tx });
+
+            return Promise.resolve(
+              segments
+                .filter(
+                  (segment) =>
+                    segment.sessionId === args.where.sessionId &&
+                    segment.endedAt === args.where.endedAt &&
+                    ownerOf(segment) === args.where.session.userId,
+                )
+                .map(({ startedAt }) => ({ startedAt })),
+            );
+          },
+          updateMany: (args) => {
+            sessionStatements.push({ name: "closeSegments", args, tx });
+            const matched = segments.filter(
+              (segment) =>
+                segment.sessionId === args.where.sessionId &&
+                segment.endedAt === args.where.endedAt &&
+                segment.startedAt.getTime() <=
+                  args.where.startedAt.lte.getTime() &&
+                ownerOf(segment) === args.where.session.userId,
+            );
+            for (const segment of matched) {
+              segment.endedAt = args.data.endedAt;
+            }
+
+            return Promise.resolve({ count: matched.length });
+          },
+        },
       };
 
       return run(tx);
@@ -218,6 +370,9 @@ function harness(lastRolloverOn: Date | null, timeZone = "UTC"): Harness {
     defers,
     order,
     trace,
+    sessions,
+    segments,
+    sessionStatements,
     transactions: () => transactions,
   };
 }
@@ -464,6 +619,7 @@ describe("rolloverIfNeeded", () => {
                 return Promise.resolve({ count: 2 });
               },
             },
+            ...NO_SESSIONS,
           });
         },
       };
@@ -585,6 +741,7 @@ describe("rolloverIfNeeded", () => {
                 return Promise.resolve({ count: 1 });
               },
             },
+            ...NO_SESSIONS,
           }),
       };
     }
@@ -719,6 +876,702 @@ describe("rolloverIfNeeded", () => {
       expect(errorSpy).toHaveBeenCalledTimes(1);
       expect(errorSpy.mock.calls[0]?.join(" ")).toContain("User.timezone");
       expect(errorSpy.mock.calls[0]?.join(" ")).not.toContain(BAD_ZONE);
+    });
+  });
+
+  // F5: a session that is never ended kept its segment open forever. The
+  // request that claims a new day now closes it.
+  describe("a stale open session", () => {
+    /** Local midnight of the day `NOW` falls in, in UTC — the default zone. */
+    const DAY_START = new Date("2026-11-11T00:00:00.000Z");
+
+    const at = (iso: string): Date => new Date(iso);
+
+    function openSession(
+      id: string,
+      startedAt: string,
+      plannedMin: number,
+      userId: string = USER_ID,
+    ): SessionRow {
+      return {
+        id,
+        userId,
+        plannedMin,
+        startedAt: at(startedAt),
+        endedAt: null,
+      };
+    }
+
+    function openSegment(
+      sessionId: string,
+      startedAt: string,
+      id = `${sessionId}-open`,
+    ): SegmentRow {
+      return { id, sessionId, startedAt: at(startedAt), endedAt: null };
+    }
+
+    function closedSegment(
+      sessionId: string,
+      startedAt: string,
+      endedAt: string,
+    ): SegmentRow {
+      return {
+        id: `${sessionId}-closed-${startedAt}`,
+        sessionId,
+        startedAt: at(startedAt),
+        endedAt: at(endedAt),
+      };
+    }
+
+    function sessionById(h: Harness, id: string): SessionRow {
+      const row = h.sessions.find((session) => session.id === id);
+      expect(row, `expected a ${id} session`).toBeDefined();
+
+      return row as SessionRow;
+    }
+
+    function segmentById(h: Harness, id: string): SegmentRow {
+      const row = h.segments.find((segment) => segment.id === id);
+      expect(row, `expected a ${id} segment`).toBeDefined();
+
+      return row as SegmentRow;
+    }
+
+    const names = (h: Harness): string[] =>
+      h.sessionStatements.map((statement) => statement.name);
+
+    it("closes yesterday's abandoned session at its planned end", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 09:00 yesterday, 25 minutes planned, never ended.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      const plannedEnd = at("2026-11-10T09:25:00.000Z");
+      expect(sessionById(h, "stale").endedAt).toEqual(plannedEnd);
+      expect(segmentById(h, "stale-open").endedAt).toEqual(plannedEnd);
+      // The segment's start is not rewritten: only the two `endedAt`s move.
+      expect(segmentById(h, "stale-open").startedAt).toEqual(
+        at("2026-11-10T09:00:00.000Z"),
+      );
+    });
+
+    it("issues exactly the four close statements, in endSession's order", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      const closeAt = at("2026-11-10T09:25:00.000Z");
+      const openOfStale = {
+        where: {
+          sessionId: "stale",
+          endedAt: null,
+          session: { userId: USER_ID },
+        },
+        select: { startedAt: true },
+      };
+      // Whole-statement equality, statement by statement: the stamp comes
+      // before the segment write and is gated on `endedAt: null`; the segment
+      // close is gated too and bounded by the closing instant; the last read
+      // is the probe that nothing is still open.
+      expect(
+        h.sessionStatements.map(({ name, args }) => ({ name, args })),
+      ).toEqual([
+        {
+          name: "findSessions",
+          args: {
+            where: {
+              userId: USER_ID,
+              endedAt: null,
+              startedAt: { lt: DAY_START },
+            },
+            select: { id: true, plannedMin: true, startedAt: true },
+          },
+        },
+        { name: "findSegments", args: openOfStale },
+        {
+          name: "stampSession",
+          args: {
+            where: { id: "stale", userId: USER_ID, endedAt: null },
+            data: { endedAt: closeAt },
+          },
+        },
+        {
+          name: "closeSegments",
+          args: {
+            where: {
+              sessionId: "stale",
+              endedAt: null,
+              startedAt: { lte: closeAt },
+              session: { userId: USER_ID },
+            },
+            data: { endedAt: closeAt },
+          },
+        },
+        { name: "findSegments", args: openOfStale },
+      ]);
+    });
+
+    it("writes no outcome, no note and no task status", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      // The only `Task` statement is still the defer, and its `data` is the
+      // counter alone: a status write would have to appear here.
+      expect(h.defers).toHaveLength(1);
+      expect(h.defers[0]?.args).toEqual(DEFER);
+      expect(h.tasks.map((task) => task.status)).toEqual(
+        taskTable().map((task) => task.status),
+      );
+      // And there is no statement to write an outcome with at all: the
+      // transaction client the close ran on has no `sessionTask`.
+      const tx = h.sessionStatements[0]?.tx;
+      expect(tx).toBeDefined();
+      expect(Object.keys(tx ?? {}).sort()).toEqual([
+        "session",
+        "sessionSegment",
+        "task",
+        "user",
+      ]);
+      // Neither session write touched anything but `endedAt`.
+      for (const statement of h.sessionStatements) {
+        if (
+          statement.name === "stampSession" ||
+          statement.name === "closeSegments"
+        ) {
+          expect(Object.keys(statement.args.data)).toEqual(["endedAt"]);
+        }
+      }
+    });
+
+    it("leaves the session's closed segments exactly as they were", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const worked = closedSegment(
+        "stale",
+        "2026-11-10T09:00:00.000Z",
+        "2026-11-10T09:10:00.000Z",
+      );
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [
+          { ...worked },
+          openSegment("stale", "2026-11-10T09:10:00.000Z"),
+        ],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      // No even split and no rewrite: the measured segment keeps both ends.
+      expect(h.segments).toHaveLength(2);
+      expect(segmentById(h, worked.id)).toEqual(worked);
+      expect(segmentById(h, "stale-open").endedAt).toEqual(
+        at("2026-11-10T09:25:00.000Z"),
+      );
+    });
+
+    it("closes at the day's start when the planned end fell after midnight", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 23:30 yesterday, 60 minutes planned: the planned end is 00:30 today,
+      // already behind `NOW` (14:00), so the session is stale — but it is
+      // closed at midnight, not credited with half an hour of today.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("late", "2026-11-10T23:30:00.000Z", 60)],
+        segments: [openSegment("late", "2026-11-10T23:30:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(sessionById(h, "late").endedAt).toEqual(DAY_START);
+      expect(segmentById(h, "late-open").endedAt).toEqual(DAY_START);
+    });
+
+    it("closes a segment opened after the planned end at its own start", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // Planned to 09:25, but the user switched tasks at 10:00 during an
+      // overrun. Closing at the planned end would end that segment 35 minutes
+      // before it began.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("overrun", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [
+          closedSegment(
+            "overrun",
+            "2026-11-10T09:00:00.000Z",
+            "2026-11-10T10:00:00.000Z",
+          ),
+          openSegment("overrun", "2026-11-10T10:00:00.000Z"),
+        ],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      const switchedAt = at("2026-11-10T10:00:00.000Z");
+      const closed = segmentById(h, "overrun-open");
+      expect(closed.endedAt).toEqual(switchedAt);
+      // Zero length, never negative.
+      expect(closed.endedAt?.getTime()).toBe(closed.startedAt.getTime());
+      // The session ends with its last segment, not before it.
+      expect(sessionById(h, "overrun").endedAt).toEqual(switchedAt);
+    });
+
+    it("floors at the latest start when two segments are open", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // One open segment is the invariant, not a guarantee. Whatever is open,
+      // none of it may come out negative and none of it may stay open.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("double", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [
+          openSegment("double", "2026-11-10T09:00:00.000Z", "double-first"),
+          openSegment("double", "2026-11-10T10:00:00.000Z", "double-second"),
+        ],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      const closeAt = at("2026-11-10T10:00:00.000Z");
+      expect(segmentById(h, "double-first").endedAt).toEqual(closeAt);
+      expect(segmentById(h, "double-second").endedAt).toEqual(closeAt);
+      expect(sessionById(h, "double").endedAt).toEqual(closeAt);
+    });
+
+    it("closes a session that has no open segment at the planned end", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("bare", "2026-11-10T09:00:00.000Z", 25)],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(sessionById(h, "bare").endedAt).toEqual(
+        at("2026-11-10T09:25:00.000Z"),
+      );
+    });
+
+    it("leaves a session alone while its planned end is still ahead", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 23:45 yesterday, 50 minutes planned, and the first request of the new
+      // day arrives at 00:10: a focus session legitimately running across
+      // midnight. It is read as a candidate and then not touched.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("running", "2026-11-10T23:45:00.000Z", 50)],
+        segments: [openSegment("running", "2026-11-10T23:45:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-11-11T00:10:00.000Z"), h.client);
+
+      expect(sessionById(h, "running").endedAt).toBeNull();
+      expect(segmentById(h, "running-open").endedAt).toBeNull();
+      expect(names(h)).toEqual(["findSessions"]);
+      // The day is claimed and the tasks deferred all the same.
+      expect(h.user.lastRolloverOn).toEqual(TODAY);
+      expect(h.defers).toHaveLength(1);
+    });
+
+    it("leaves an overrun session alone inside the four-hour grace", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 23:30 yesterday, 25 minutes planned: the planned end was 23:55, and
+      // the first request of the new day arrives at 00:05 with the user still
+      // working. Closing it here would refuse the End request they are about
+      // to make and lose the outcomes it carries.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("overrun", "2026-11-10T23:30:00.000Z", 25)],
+        segments: [openSegment("overrun", "2026-11-10T23:30:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-11-11T00:05:00.000Z"), h.client);
+
+      expect(sessionById(h, "overrun").endedAt).toBeNull();
+      expect(segmentById(h, "overrun-open").endedAt).toBeNull();
+      // Read as a candidate, and nothing after that.
+      expect(names(h)).toEqual(["findSessions"]);
+      expect(h.user.lastRolloverOn).toEqual(TODAY);
+      expect(h.defers).toHaveLength(1);
+    });
+
+    it("closes that overrun session at its planned end once the grace is spent", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("overrun", "2026-11-10T23:30:00.000Z", 25)],
+        segments: [openSegment("overrun", "2026-11-10T23:30:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-11-11T04:00:00.000Z"), h.client);
+
+      // 23:55, not 03:55 and not 04:00: the grace decides whether to close,
+      // never when the session is said to have ended.
+      const plannedEnd = at("2026-11-10T23:55:00.000Z");
+      expect(sessionById(h, "overrun").endedAt).toEqual(plannedEnd);
+      expect(segmentById(h, "overrun-open").endedAt).toEqual(plannedEnd);
+    });
+
+    it("draws the grace's edge at exactly four hours past the planned end", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const stored = (): StoredSessions => ({
+        sessions: [openSession("overrun", "2026-11-10T23:30:00.000Z", 25)],
+        segments: [openSegment("overrun", "2026-11-10T23:30:00.000Z")],
+      });
+      const inside = harness(day("2026-11-10"), "UTC", stored());
+      const edge = harness(day("2026-11-10"), "UTC", stored());
+
+      // 03:54:59.999 is still inside; 03:55 itself is not — `>` strictly.
+      await rolloverIfNeeded(
+        USER_ID,
+        at("2026-11-11T03:54:59.999Z"),
+        inside.client,
+      );
+      await rolloverIfNeeded(
+        USER_ID,
+        at("2026-11-11T03:55:00.000Z"),
+        edge.client,
+      );
+
+      expect(sessionById(inside, "overrun").endedAt).toBeNull();
+      expect(sessionById(edge, "overrun").endedAt).toEqual(
+        at("2026-11-10T23:55:00.000Z"),
+      );
+    });
+
+    it("closes a session abandoned yesterday afternoon on a morning request", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 15:00 yesterday, 50 minutes planned, walked away from. The grace ran
+      // out at 19:50 the same evening, long before this 08:00 request.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("afternoon", "2026-11-10T15:00:00.000Z", 50)],
+        segments: [openSegment("afternoon", "2026-11-10T15:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-11-11T08:00:00.000Z"), h.client);
+
+      const plannedEnd = at("2026-11-10T15:50:00.000Z");
+      expect(sessionById(h, "afternoon").endedAt).toEqual(plannedEnd);
+      expect(segmentById(h, "afternoon-open").endedAt).toEqual(plannedEnd);
+    });
+
+    it("closes a session it once exempted at a later day's rollover", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("running", "2026-11-10T23:45:00.000Z", 50)],
+        segments: [openSegment("running", "2026-11-10T23:45:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-11-11T00:10:00.000Z"), h.client);
+      // Abandoned after all. The next day's first request closes it at its
+      // planned end — 00:35 on the 11th, which is before the 12th began.
+      await rolloverIfNeeded(USER_ID, at("2026-11-12T09:00:00.000Z"), h.client);
+
+      const plannedEnd = at("2026-11-11T00:35:00.000Z");
+      expect(sessionById(h, "running").endedAt).toEqual(plannedEnd);
+      expect(segmentById(h, "running-open").endedAt).toEqual(plannedEnd);
+    });
+
+    it("leaves a session started today alone", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // Started at 09:00 today with 25 minutes planned — long overrun by
+      // 14:00, but it is today's session and not this rollover's business.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("today", "2026-11-11T09:00:00.000Z", 25)],
+        segments: [openSegment("today", "2026-11-11T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(sessionById(h, "today").endedAt).toBeNull();
+      expect(segmentById(h, "today-open").endedAt).toBeNull();
+      // Not even a candidate: the read's own `startedAt` bound excluded it.
+      expect(names(h)).toEqual(["findSessions"]);
+    });
+
+    it("leaves a session started exactly at the day's start alone", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // `lt`, not `lte`: midnight belongs to the day that is beginning.
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("midnight", "2026-11-11T00:00:00.000Z", 25)],
+        segments: [openSegment("midnight", "2026-11-11T00:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(sessionById(h, "midnight").endedAt).toBeNull();
+    });
+
+    it("closes every stale session, should there be more than one", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-08"), "UTC", {
+        sessions: [
+          openSession("older", "2026-11-09T09:00:00.000Z", 25),
+          openSession("newer", "2026-11-10T16:00:00.000Z", 50),
+        ],
+        segments: [
+          openSegment("older", "2026-11-09T09:00:00.000Z"),
+          openSegment("newer", "2026-11-10T16:00:00.000Z"),
+        ],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(sessionById(h, "older").endedAt).toEqual(
+        at("2026-11-09T09:25:00.000Z"),
+      );
+      expect(sessionById(h, "newer").endedAt).toEqual(
+        at("2026-11-10T16:50:00.000Z"),
+      );
+      expect(h.segments.every((segment) => segment.endedAt !== null)).toBe(
+        true,
+      );
+    });
+
+    it("runs no session statement at all when the claim is lost", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // The winner already wrote today's date; this request matched nothing.
+      const h = harness(TODAY, "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(h.sessionStatements).toHaveLength(0);
+      expect(h.defers).toHaveLength(0);
+      // Still open: it is the winner's to close, inside the winner's claim.
+      expect(sessionById(h, "stale").endedAt).toBeNull();
+      expect(segmentById(h, "stale-open").endedAt).toBeNull();
+    });
+
+    it("still increments deferCount exactly once alongside the close", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(h.order).toEqual(["claim", "defer"]);
+      expect(h.defers).toHaveLength(1);
+      expect(h.defers[0]?.args).toEqual(DEFER);
+      expect(taskById(h.tasks, "task-todo").deferCount).toBe(1);
+      expect(taskById(h.tasks, "task-in-progress").deferCount).toBe(4);
+      // One transaction, and the close ran on the claim's own client: on the
+      // outer one it would commit even when the claim rolled back.
+      expect(h.transactions()).toBe(1);
+      expect(h.sessionStatements.length).toBeGreaterThan(0);
+      for (const statement of h.sessionStatements) {
+        expect(statement.tx).toBe(h.claims[0]?.tx);
+      }
+    });
+
+    it("skips the segments of a session the user ended first", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+      // The user's own end commits between the candidate read and the stamp:
+      // by the time the stamp runs the session is no longer open.
+      const endedByUser = at("2026-11-11T13:59:59.000Z");
+      const client: RolloverClient = {
+        $transaction: (run) =>
+          h.client.$transaction((tx) =>
+            run({
+              ...tx,
+              session: {
+                findMany: tx.session.findMany,
+                updateMany: (args) => {
+                  sessionById(h, "stale").endedAt = endedByUser;
+                  segmentById(h, "stale-open").endedAt = endedByUser;
+
+                  return tx.session.updateMany(args);
+                },
+              },
+            }),
+          ),
+      };
+
+      await expect(
+        rolloverIfNeeded(USER_ID, NOW, client),
+      ).resolves.toBeUndefined();
+
+      // The gated stamp matched nothing, so nothing after it ran: the user's
+      // end stands, and the rollover itself still went through.
+      expect(names(h)).toEqual([
+        "findSessions",
+        "findSegments",
+        "stampSession",
+      ]);
+      expect(sessionById(h, "stale").endedAt).toEqual(endedByUser);
+      expect(segmentById(h, "stale-open").endedAt).toEqual(endedByUser);
+      expect(h.user.lastRolloverOn).toEqual(TODAY);
+    });
+
+    it("rejects, taking the claim with it, when a segment survives the close", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+      // A switch commits after the first segment read: a new segment, opened
+      // after the instant the close was computed for.
+      const client: RolloverClient = {
+        $transaction: (run) =>
+          h.client.$transaction((tx) =>
+            run({
+              ...tx,
+              session: {
+                findMany: tx.session.findMany,
+                updateMany: (args) => {
+                  h.segments.push(
+                    openSegment(
+                      "stale",
+                      "2026-11-11T13:59:59.000Z",
+                      "stale-switched",
+                    ),
+                  );
+
+                  return tx.session.updateMany(args);
+                },
+              },
+            }),
+          ),
+      };
+
+      // The rejection is what rolls the real transaction back — claim, defer
+      // and stamp together — so an ended session with a running clock is
+      // never committed, and the next request retries the whole rollover.
+      await expect(rolloverIfNeeded(USER_ID, NOW, client)).rejects.toThrow(
+        "stale-session close left a segment open",
+      );
+      // The late segment was not force-closed at an instant before it began.
+      expect(segmentById(h, "stale-switched").endedAt).toBeNull();
+    });
+
+    it("rejects when a close statement throws, and names nobody", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [openSession("stale", "2026-11-10T09:00:00.000Z", 25)],
+        segments: [openSegment("stale", "2026-11-10T09:00:00.000Z")],
+      });
+      const failure = new Error("connection reset");
+      const client: RolloverClient = {
+        $transaction: (run) =>
+          h.client.$transaction((tx) =>
+            run({
+              ...tx,
+              sessionSegment: {
+                findMany: tx.sessionSegment.findMany,
+                updateMany: () => Promise.reject(failure),
+              },
+            }),
+          ),
+      };
+
+      // Propagated untouched: `$transaction` rejecting is the rollback, and
+      // `middleware/rollover.ts` is what keeps it from failing the request.
+      await expect(rolloverIfNeeded(USER_ID, NOW, client)).rejects.toBe(
+        failure,
+      );
+    });
+
+    it("scopes every session and segment statement to the user", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "UTC", {
+        sessions: [
+          openSession("stale", "2026-11-10T09:00:00.000Z", 25),
+          // Another user's session, just as stale, and never to be touched.
+          openSession("foreign", "2026-11-10T09:00:00.000Z", 25, OTHER_USER_ID),
+        ],
+        segments: [
+          openSegment("stale", "2026-11-10T09:00:00.000Z"),
+          openSegment("foreign", "2026-11-10T09:00:00.000Z"),
+        ],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      expect(h.sessionStatements.length).toBeGreaterThan(0);
+      for (const statement of h.sessionStatements) {
+        // `Session` carries `userId` itself; a segment reaches it through its
+        // session, which is the only route it has.
+        const scope =
+          statement.name === "findSessions" || statement.name === "stampSession"
+            ? statement.args.where.userId
+            : statement.args.where.session.userId;
+        expect(scope, statement.name).toBe(USER_ID);
+      }
+      expect(JSON.stringify(h.sessionStatements)).not.toContain(OTHER_USER_ID);
+      expect(sessionById(h, "foreign").endedAt).toBeNull();
+      expect(segmentById(h, "foreign-open").endedAt).toBeNull();
+      expect(sessionById(h, "stale").endedAt).not.toBeNull();
+    });
+
+    it("measures the day's start as local midnight, not the date's UTC label", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // 20:00 on the 10th in Chicago is 02:00Z on the 11th — *after* the UTC
+      // midnight that labels the 11th, and four hours before the instant the
+      // 11th actually begins there (06:00Z). Planned for five hours, so the
+      // planned end (07:00Z) is past the day's start, and its grace (11:00Z)
+      // is behind `NOW` (14:00Z).
+      const h = harness(day("2026-11-10"), "America/Chicago", {
+        sessions: [openSession("evening", "2026-11-11T02:00:00.000Z", 300)],
+        segments: [openSegment("evening", "2026-11-11T02:00:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      const localMidnight = at("2026-11-11T06:00:00.000Z");
+      // The claim still writes the label...
+      expect(h.claims[0]?.args.data.lastRolloverOn).toEqual(day("2026-11-11"));
+      // ...while the candidate bound and the close use the instant. With the
+      // label as the bound this session would not be a candidate at all, and
+      // closed at the label it would end two hours before it started.
+      const find = h.sessionStatements[0];
+      expect(
+        find?.name === "findSessions" && find.args.where.startedAt,
+      ).toEqual({ lt: localMidnight });
+      expect(sessionById(h, "evening").endedAt).toEqual(localMidnight);
+      expect(segmentById(h, "evening-open").endedAt).toEqual(localMidnight);
+    });
+
+    it("measures a spring-forward day's start in the zone's own offset", async () => {
+      const { rolloverIfNeeded } = await loadRollover();
+      // Midnight on 2026-03-09 in Chicago is 05:00Z — CDT, the day after the
+      // clocks moved — not the 06:00Z a fixed winter offset would give.
+      const h = harness(day("2026-03-08"), "America/Chicago", {
+        sessions: [openSession("spring", "2026-03-09T04:30:00.000Z", 120)],
+        segments: [openSegment("spring", "2026-03-09T04:30:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, at("2026-03-09T15:00:00.000Z"), h.client);
+
+      expect(sessionById(h, "spring").endedAt).toEqual(
+        at("2026-03-09T05:00:00.000Z"),
+      );
+    });
+
+    it("measures the day's start in UTC for an unusable zone, with one log line", async () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { rolloverIfNeeded } = await loadRollover();
+      const h = harness(day("2026-11-10"), "Mars/Olympus_Mons", {
+        sessions: [openSession("late", "2026-11-10T23:30:00.000Z", 60)],
+        segments: [openSegment("late", "2026-11-10T23:30:00.000Z")],
+      });
+
+      await rolloverIfNeeded(USER_ID, NOW, h.client);
+
+      // The same fallback the claim's own day took, so the two agree — and no
+      // second line about a condition the first already reported.
+      expect(sessionById(h, "late").endedAt).toEqual(DAY_START);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

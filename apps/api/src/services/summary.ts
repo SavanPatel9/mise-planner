@@ -85,22 +85,41 @@ const SUMMARY_BLOCK_SELECT = {
  * `endedAt` is nullable because a session that is still running has one open
  * segment — `aggregateDaySummary` clamps it rather than treating it as
  * zero-length.
+ *
+ * `session` carries the two columns that say when the session was *planned* to
+ * end, which is what bounds how far an open segment may be clamped forward —
+ * see `pastPlannedEnd`.
  */
 export interface SummarySegmentRow {
   taskId: string;
   startedAt: Date;
   endedAt: Date | null;
   task: SummaryTaskRow;
+  session: SummarySegmentSessionRow;
 }
+
+/** The segment's session, for its planned end: start plus planned length. */
+interface SummarySegmentSessionRow {
+  startedAt: Date;
+  plannedMin: number;
+}
+
+const SUMMARY_SEGMENT_SESSION_SELECT = {
+  startedAt: true,
+  plannedMin: true,
+} satisfies Record<keyof SummarySegmentSessionRow, true>;
 
 const SUMMARY_SEGMENT_SELECT = {
   taskId: true,
   startedAt: true,
   endedAt: true,
   task: { select: SUMMARY_TASK_SELECT },
+  session: { select: SUMMARY_SEGMENT_SESSION_SELECT },
 } satisfies Record<
   keyof SummarySegmentRow,
-  true | { select: SummaryTaskSelect }
+  | true
+  | { select: SummaryTaskSelect }
+  | { select: typeof SUMMARY_SEGMENT_SESSION_SELECT }
 >;
 
 /**
@@ -329,10 +348,13 @@ interface TaskTally {
   /**
    * `session.endedAt` of the row `outcome`/`note` came from, as a timestamp.
    * `null` means no outcome row has been seen yet, which is why it is not
-   * folded into `outcome === null`: a row may legitimately carry a null
-   * outcome, and it still settles what this task's outcome is. A row whose
-   * session has no `endedAt` (impossible through the read above, possible
-   * through the type) stands in as `-Infinity`, so any dated row beats it.
+   * folded into `outcome === null`: a row may carry a null outcome — a
+   * session the rollover closed on the user's behalf records none — and it
+   * is still a row. Such a row only stands until one with a recorded outcome
+   * is seen, and never replaces one, however late its session ended. A row
+   * whose session has no `endedAt` (impossible through the read above,
+   * possible through the type) stands in as `-Infinity`, so any dated row
+   * beats it.
    */
   recordedAt: number | null;
 }
@@ -351,7 +373,9 @@ function toMinutes(ms: number): number {
  * open segment (`endedAt` null, the session still running) ends at `now` or at
  * the day's end, whichever comes first: on today that is the clock, and on a
  * past day left open by a session that was never ended it is the day's end,
- * rather than the zero a null would otherwise read as. `Math.max(0, …)` covers
+ * rather than the zero a null would otherwise read as. (The days such a
+ * segment is not counted on at all are `pastPlannedEnd`'s, decided before this
+ * is called.) `Math.max(0, …)` covers
  * the cases where the two clips cross — a future day, or a clock that has
  * stepped behind rows already written.
  */
@@ -369,6 +393,32 @@ function clippedMs(
   );
 
   return Math.max(0, to - from);
+}
+
+/**
+ * Whether an *open* segment has nothing to say about this day: the day begins
+ * at or after the instant its session was planned to end.
+ *
+ * Without this bound a session that was never ended is credited with every
+ * later day in full — its open segment matches each day's read and `clippedMs`
+ * clamps it to that day's whole window. The rollover closes such a session
+ * (`closeStaleSessions`), so this is the second line and not the first: it
+ * holds when the rollover failed, and for the session the rollover
+ * deliberately leaves open because its planned end is still ahead.
+ *
+ * Only the day's *start* is compared, so any day that begins before the planned
+ * end is untouched — the day the session started, and the next one when it was
+ * planned across midnight — and a running session's live summary reads exactly
+ * as it did. Closed segments never reach here: their own `endedAt` bounds them.
+ */
+function pastPlannedEnd(
+  session: SummarySegmentSessionRow,
+  window: DayWindow,
+): boolean {
+  const plannedEnd =
+    session.startedAt.getTime() + session.plannedMin * MINUTE_MS;
+
+  return window.start.getTime() >= plannedEnd;
 }
 
 /**
@@ -434,6 +484,13 @@ export function aggregateDaySummary(
   }
 
   for (const segment of rows.segments) {
+    // Skipped before the tally, not added as zero: a task whose only trace on
+    // this day is a segment abandoned on an earlier one was not worked today,
+    // and must not appear as a row that says it was.
+    if (segment.endedAt === null && pastPlannedEnd(segment.session, window)) {
+      continue;
+    }
+
     const tally = tallyFor(segment.taskId, segment.task.title);
 
     tally.actualMs += clippedMs(
@@ -455,7 +512,20 @@ export function aggregateDaySummary(
     // says where this task was left off, and the latest session is where it was
     // left off. Strictly-later, so a tie is settled by the read's order
     // (`SUMMARY_SESSION_TASK_ORDER_BY`) rather than by which row came last.
-    if (tally.recordedAt === null || recordedAt > tally.recordedAt) {
+    //
+    // "Latest" is among rows of the same kind. A row with no outcome is a
+    // session nobody reported on — the rollover's stale-session close writes
+    // those — and what the user did say about the task that day must not be
+    // erased by a session they walked away from afterwards. So a recorded
+    // outcome always displaces an unrecorded one, and is never displaced by
+    // one.
+    const recorded = row.outcome !== null;
+    const heldRecorded = tally.outcome !== null;
+    if (
+      tally.recordedAt === null ||
+      (recorded && !heldRecorded) ||
+      (recorded === heldRecorded && recordedAt > tally.recordedAt)
+    ) {
       tally.outcome = row.outcome;
       tally.note = row.note;
       tally.recordedAt = recordedAt;
