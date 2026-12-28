@@ -960,7 +960,7 @@ None are MVP defects — the full loop verified clean in live use.
 - **B5 — Morning default to Dump (small):** land on Dump in the morning if no
   dump has happened today; always skippable; dumps remain possible any time.
 
-## Final-audit findings (2026-12-28, three parallel whole-codebase reviews; not yet fixed)
+## Final-audit findings (2026-12-28, three parallel whole-codebase reviews; fixed in M8 below)
 
 Cross-cutting defects found after MVP close-out. Severity-ranked; file refs
 verified by the reviewers against the code. Clean lenses on record: userId
@@ -1017,7 +1017,7 @@ derived-clock discipline.
 
 ---
 
-## M8 — Hardening (final-audit findings; drafted 2026-12-28; task list approved by Savan 2026-12-28)
+## M8 — Hardening (final-audit findings; drafted and approved 2026-12-28; all four tasks merged 2026-12-28, live checks and deploy pending)
 
 Fixes F1–F14 from the final audit. Policy decisions baked in below were
 recommended by the audit master agent; Savan vetoes at the gate. Sequential
@@ -1090,7 +1090,9 @@ T1→T4; T3 and T4's web half could later run parallel to API work if split.
       session resolves to the ended-elsewhere flow instead of retry copy
       on a running timer (F9).
 
-- [ ] **M8-T4 — Low-severity sweep [dispatch: paste]**
+- [x] **M8-T4 — Low-severity sweep [dispatch: paste]** — done 2026-12-28, merged to main as `8344d67` (fast-forward). Gate on main: typecheck, lint, format and build clean; API 1121 and web 445 tests green. No schema change. **Live check not yet run** (F10 with a stored zone on a different calendar day; F13 refused time edit keeps input, incl. on a closed block; F14a no rollover on an authenticated 404).
+  - choices: F10 "today" comes from `GET /api/settings`' timezone (one extra request before Summary's first read; falls back to the browser's day if it fails). F11 `localDayStart` in `timezone.ts` shifts forward to the first existing instant; summary, rollover and the plan-day check all use it. F12 `reanchorRolloverToZone` (exported from `rollover.ts`) moves `lastRolloverOn` forward only, called in-transaction by the two writers of `User.timezone` (`updateSettings`, `applyDetectedTimezone`) when the zone actually changes; the west case is documented as accepted. F13 an untouched input sends its original instant; an edited end means "next day" only if the block already crossed midnight or the value is 00:00. F14a `mountGated` puts rollover in front of each gated router, with a test that fails for any router below the gate without it. F14b the store's own `pruneSessions`, fired unawaited after a won claim (`rolloverIfNeeded` now returns whether it won), class-only error log. F14c `P2003` is retried once like `P2002`, then a 409 — in `routes/plan.ts`, where the `P2002` retry already lives.
+  - follow-up noted, not fixed: `services/googleCalendar.ts` builds all-day busy intervals with `zonedTimeToUtc(day, 0, 0)`, the same class as F11; harmless inside the 08:00–22:00 working hours.
   - fixes: F8, F10, F11, F12, F13, F14
   - depends-on: M8-T2 (rollover changes land first)
   - files: `apps/api/src/services/sessions.ts`, `apps/api/src/services/planner.ts`, `apps/api/src/app.ts`, `apps/api/src/auth/session.ts` or rollover, `apps/api/src/timezone.ts`, `apps/web/src/pages/Summary.tsx`, `apps/web/src/components/PlanTimeline.tsx`, tests
