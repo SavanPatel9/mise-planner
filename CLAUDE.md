@@ -58,6 +58,10 @@ exclude current non-LTS lines (23, 25), so strict mode would fail
 
 ## Dev loop
 
+Orchestration happens through a master agent — the bootstrap prompt and
+dispatch-mode rules live in the **Master-agent protocol** section at the top
+of `docs/plan.md`.
+
 1. Pick the next unchecked task in `docs/plan.md` (respect depends-on).
 2. **implementer** builds it.
 3. **test-writer** adds/updates tests.

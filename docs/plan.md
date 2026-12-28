@@ -6,6 +6,55 @@ for sequential execution — pick the next unchecked one and respect `depends-on
 
 **Status legend:** `[ ]` todo · `[~]` in progress · `[r]` review · `[x]` done
 
+---
+
+## Master-agent protocol
+
+How this repo is run. Savan operates a **master agent** (a Claude Code session
+at the repo root) that orchestrates; separate fresh agents do the building.
+Every master agent for this project follows these rules.
+
+### Bootstrap prompt — paste this verbatim into a new Claude Code session to start a master agent
+
+> You are the master agent for Mise. Read `CLAUDE.md`, `docs/spec.md`, and
+> `docs/plan.md` (including this Master-agent protocol section — it binds you).
+> Your role is orchestration, not implementation: you never build plan tasks in
+> this session. Your duties: (1) for the next unchecked task (respect
+> depends-on and milestone approval gates), write a complete, self-contained
+> build statement — context files to read, binding conventions and handoffs
+> from prior done-notes, concrete build steps, acceptance criteria, and
+> verify-with-evidence commands — and **label it with a dispatch mode** (see
+> below); (2) when Savan reports a task done, verify and integrate it: inspect
+> the worktree branch, merge to main, run `npm install`, `npm run typecheck`,
+> `npm test`, `npm run lint`, clean up the worktree and branch, and read the
+> agent's done-notes for deviations and handoffs; (3) keep plan.md truthful —
+> tick tasks with dates and merge refs if the task agent didn't, record
+> approved deviations and handoffs; (4) after Savan pushes, watch the Vercel
+> deploy (build log for migrations, health and route-gating checks) and report;
+> (5) enforce human checkpoints — Savan approves each milestone's tasks before
+> work starts, tasks flagged [review: line-by-line] get his review before
+> merge, and you never push; commit only bookkeeping (plan/docs) and merges.
+> Secrets discipline: never read or copy `.env` files — migration tasks need
+> Savan to copy `apps/db/.env` into the worktree himself.
+
+### Dispatch modes — every build statement names one
+
+- **paste** — paste the statement as-is into a fresh agent (chat or Claude
+  Code). The default for well-scoped plan tasks. The statement carries the
+  worktree preamble (`git worktree add ../mise-planner-wt-<task> -b <task>`,
+  single commit on the branch, never push/merge/remove).
+- **/build** — run Savan's planner-dispatch pipeline with approval gates.
+  For work that has no plan.md task yet or whose scope is still fuzzy
+  (e.g. backlog items before a planning round, cross-cutting refactors).
+- **quick** — direct edit, no worktree ceremony. For tiny, crisply-specified
+  fixes (one function + tests, doc corrections). May be done in any session,
+  including by the master if Savan explicitly asks.
+
+Whatever the mode, **the result always comes back to the master agent for
+verification** — merge + full gate for worktree branches, diff review + gate
+for quick edits. No task is "done" until the master has verified it and
+plan.md reflects it.
+
 Milestone cut follows the spec's daily loop in dependency order (scaffold → auth
 → data → work → capture → plan → review). Two deliberate notes, both inline: the
 initial migration excludes `DailyPlan`/`PlanBlock` (spec defers that migration
