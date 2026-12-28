@@ -1017,7 +1017,7 @@ derived-clock discipline.
 
 ---
 
-## M8 — Hardening (final-audit findings; drafted 2026-12-28, awaiting Savan's task-list approval)
+## M8 — Hardening (final-audit findings; drafted 2026-12-28; task list approved by Savan 2026-12-28)
 
 Fixes F1–F14 from the final audit. Policy decisions baked in below were
 recommended by the audit master agent; Savan vetoes at the gate. Sequential
