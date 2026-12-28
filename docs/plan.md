@@ -960,6 +960,61 @@ None are MVP defects — the full loop verified clean in live use.
 - **B5 — Morning default to Dump (small):** land on Dump in the morning if no
   dump has happened today; always skippable; dumps remain possible any time.
 
+## Final-audit findings (2026-12-28, three parallel whole-codebase reviews; not yet fixed)
+
+Cross-cutting defects found after MVP close-out. Severity-ranked; file refs
+verified by the reviewers against the code. Clean lenses on record: userId
+scoping (zero exceptions), auth gate topology, token-crypto leak paths, error
+hygiene, transaction discipline, shared-type sync, web contract drift,
+derived-clock discipline.
+
+- **F1 (CRITICAL) — task delete wedges a running session.** `deleteTask`
+  (`services/tasks.ts:386`) has no open-session guard; `SessionTask.task` is
+  `onDelete: Cascade`, so deleting a running session's only task empties the
+  session's task set — `endSession` then 400s on every possible body
+  (`sessions.schema.ts` `.min(1)` vs the set-equality check) and `startSession`
+  409s forever. Unrecoverable via API. Found independently by two reviewers.
+- **F2 (HIGH) — even-split fabricates time after a mid-session task delete**
+  (`sessions.ts:1231-1272`): the cascade can reduce segments to one, firing
+  the split path and rewriting real measured segments onto wrong tasks.
+- **F3 (MEDIUM) — deleting a task rewrites history**: cascades erase its
+  segments/outcomes from past days' summaries. (F1–F3 share one root cause:
+  hard cascade + no delete-time policy. Candidate fix: tasks with session
+  history can't be hard-deleted — convert to `DROPPED` instead.)
+- **F4 (MEDIUM) — allowlist cannot revoke**: `isAllowed` runs only in the
+  verify callback; a live session cookie keeps working for its full 30 days
+  after an email is removed from `ALLOWED_EMAILS`. Fix: re-check in
+  `deserializeUser`.
+- **F5 (MEDIUM) — abandoned open segment accrues 1440 min/day in summaries**
+  (`summary.ts:358-372`): a never-ended session's open segment matches every
+  later day's window with no lower bound. Needs a policy (e.g. stale-session
+  auto-close at rollover, or clamp open segments to their start day).
+- **F6 (MEDIUM, web) — Plan's start-from-block misreports 409s**
+  (`Plan.tsx:323`): a closed task's block shows "session already running";
+  `PlanBlockDto` lacks task status so the block can't be greyed either.
+- **F7 (MEDIUM, web) — session started from a Plan block never shows
+  "where you left off"** (`App.tsx:291`/`Focus.tsx:262`): start-response
+  tasks carry `lastNote: null` and Focus skips its `/active` re-read.
+- **F8 (LOW) — `switchTask` lacks `endSession`'s backward-clock floor**
+  (`sessions.ts:989`): an NTP step back can write overlapping segments.
+- **F9 (LOW, web) — Focus switch/extend 409s on a dead session show retry
+  copy** (`Focus.tsx:450,477`); timer keeps counting on an ended session.
+- **F10 (LOW, web) — Summary's "today"/date cap uses the browser's day, not
+  the stored timezone** (`Summary.tsx:112,137`).
+- **F11 (LOW) — DST-nonexistent local midnight skews `dayWindow`**
+  (`summary.ts:523` vs `timezone.ts` contract; affects Santiago/Havana-class
+  zones, not Chicago).
+- **F12 (LOW) — timezone change can double- or zero-increment deferCount**
+  (`rollover.ts:141-159`).
+- **F13 (LOW, web) — PlanTimeline applies both edited times to the start's
+  local date** (`PlanTimeline.tsx:129`), inverting cross-midnight blocks on
+  an unchanged save; block-day 400s also carry no `fields`, so Plan shows
+  retry copy and discards input (`planner.ts:932`/`Plan.tsx:296`).
+- **F14 (LOW) — housekeeping**: rollover transaction runs on 404'd `/api/*`
+  paths (mount above `notFound`); `user_sessions` has no reliable pruner on
+  serverless; planner's outside-transaction task read turns a concurrent
+  delete into a 500 (`planner.ts:663`, P2003 vs P2002-only retry).
+
 ---
 
 ## v2 (milestone level only — no task breakdown yet)
