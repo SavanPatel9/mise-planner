@@ -84,3 +84,21 @@ export interface UpdateTaskInput {
   dueAt?: string | null;
   status?: TaskStatus;
 }
+
+/**
+ * Body of the `200` a `DELETE /api/tasks/:id` answers with when the task was
+ * *converted* rather than removed. The route has two successes:
+ *
+ * - `204`, empty body: the task had no focus-session history and was
+ *   hard-deleted.
+ * - `200`, this body: the task has session history (it was part of a session,
+ *   or has time recorded against it), which a delete would erase from past
+ *   days. It was moved to `status: "DROPPED"` instead, and `task` is the stored
+ *   row — so `task.status` is always `"DROPPED"` here.
+ *
+ * An object root rather than a bare `Task`, for the same reason as
+ * `BulkCreateTasksResponse`.
+ */
+export interface DeleteTaskConvertedResponse {
+  task: Task;
+}

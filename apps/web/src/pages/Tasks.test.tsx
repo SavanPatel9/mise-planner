@@ -655,6 +655,78 @@ describe("Tasks delete", () => {
     expect(callsTo("DELETE", `${TASKS}/t1`)).toHaveLength(1);
   });
 
+  it("removes the row and says nothing when the server hard-deletes (204)", async () => {
+    route({
+      [LIST]: ok([task({ id: "t1", title: "Old prep list" })]),
+      [deleteKey("t1")]: noContent,
+    });
+
+    render(<Tasks />);
+    await waitForList();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: 'Delete "Old prep list"' }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: 'Confirm deleting "Old prep list"' }),
+    );
+
+    // Past the response, not just the optimistic removal: the row is still
+    // gone once the request has settled, and neither message slot spoke.
+    await waitFor(() => {
+      expect(group(/to do/i).getByText("No tasks.")).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Old prep list")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /dropped/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("moves the row to Dropped and announces it when the server converts the delete (200)", async () => {
+    route({
+      [LIST]: ok([task({ id: "t1", title: "Old prep list" })]),
+      [deleteKey("t1")]: ok({
+        task: task({
+          id: "t1",
+          title: "Old prep list",
+          status: "DROPPED",
+          updatedAt: "2026-11-16T09:00:00.000Z",
+        }),
+      }),
+    });
+
+    render(<Tasks />);
+    await waitForList();
+
+    fireEvent.click(
+      screen.getByRole("button", { name: 'Delete "Old prep list"' }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: 'Confirm deleting "Old prep list"' }),
+    );
+
+    // A polite notice in the status region — not the error banner, which
+    // stays out of it: nothing failed.
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      /focus-session history.*moved to dropped instead of deleted/i,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // The row left its group and is behind the Dropped toggle.
+    expect(
+      group(/to do/i).queryByText("Old prep list"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show dropped (1)" }));
+    expect(
+      within(screen.getByRole("region", { name: /hide dropped/i })).getByText(
+        "Old prep list",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Old prep list")).toHaveLength(1);
+  });
+
   it("restores the row when the delete fails", async () => {
     route({
       [LIST]: ok([task({ id: "t1", title: "Old prep list" })]),
@@ -676,5 +748,7 @@ describe("Tasks delete", () => {
       /couldn't delete the task/i,
     );
     expect(group(/to do/i).getByText("Old prep list")).toBeInTheDocument();
+    // A failure is the error banner's to report; the notice slot is silent.
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });

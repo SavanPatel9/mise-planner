@@ -18,6 +18,8 @@ const LOAD_FAILED = "Couldn't load your tasks. Please reload the page.";
 const CREATE_FAILED = "Couldn't add the task. Please try again.";
 const UPDATE_FAILED = "Couldn't save that change. Please try again.";
 const DELETE_FAILED = "Couldn't delete the task. Please try again.";
+const DELETE_CONVERTED =
+  "This task has focus-session history, so it was moved to Dropped instead of deleted.";
 const RATE_LIMITED =
   "Too many requests right now — give it a moment and try again.";
 const INVALID_DUE = "Enter a valid date and time.";
@@ -151,6 +153,10 @@ export function Tasks() {
   // One message slot for whichever mutation failed last; each new mutation
   // clears it so the copy always describes the latest attempt.
   const [mutationError, setMutationError] = useState<string | null>(null);
+  // Not an error, so not that slot: a delete the server answered by dropping
+  // the task instead. Cleared by the next delete only — it describes where a
+  // row went, which an unrelated edit does not make untrue.
+  const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
   // Ids with a request in flight: their rows sit still so a second click
   // cannot race the first, and a reconcile never lands on top of a rollback.
   const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(new Set());
@@ -352,10 +358,21 @@ export function Tasks() {
     }
 
     setMutationError(null);
+    setDeleteNotice(null);
     markPending(task.id);
     setTasks((current) => current.filter((t) => t.id !== task.id));
 
     void deleteTask(task.id)
+      .then((converted) => {
+        if (converted === null) {
+          return;
+        }
+
+        // The server kept the task because it has session history: the row
+        // comes back as stored (`DROPPED`), so it lands in the Dropped section.
+        setTasks((current) => sortTasks([...current, converted]));
+        setDeleteNotice(DELETE_CONVERTED);
+      })
       .catch((error: unknown) => {
         setTasks((current) => sortTasks([...current, task]));
         setMutationError(mutationErrorCopy(error, DELETE_FAILED));
@@ -579,6 +596,19 @@ export function Tasks() {
               className="mt-4 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
             >
               {mutationError}
+            </p>
+          ) : null}
+
+          {/* Mounted with its message, like the alert above, rather than kept
+              as an empty live region: the app shell already holds the one
+              always-present status region, and a second would be
+              indistinguishable from it by role. */}
+          {deleteNotice !== null ? (
+            <p
+              role="status"
+              className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700"
+            >
+              {deleteNotice}
             </p>
           ) : null}
 

@@ -437,9 +437,14 @@ type CloseSegmentArgs = {
  * task, since every id in a group takes the same status; `userId` is in the
  * `where` beside the ids, so a task that is somehow not this user's is not
  * written even though it reached here through their own session.
+ *
+ * `status` is the gate that keeps an end from re-opening a closed task: a task
+ * can be dropped while its session runs (`deleteTask` in `services/tasks.ts`
+ * converts a task with session history to `DROPPED`), and the outcome an end
+ * reports for it must not write it back to `DONE` or `IN_PROGRESS`.
  */
 type UpdateTaskStatusArgs = {
-  where: UserScope & { id: { in: string[] } };
+  where: UserScope & { id: { in: string[] }; status: { in: TaskStatus[] } };
   data: { status: TaskStatus };
 };
 
@@ -1324,10 +1329,17 @@ export async function endSession(
         .filter((task) => task.outcome === outcome)
         .map((task) => task.taskId);
 
+    // Only a task that is still open takes a status from its outcome. One
+    // that was closed while the session ran — dropped by a delete, which keeps
+    // a task with session history as `DROPPED` — stays closed: its outcome and
+    // note are on the `SessionTask` row above either way, and the end succeeds
+    // with it in the set.
+    const open = [...OPEN_TASK_STATUSES];
+
     const done = byOutcome("DONE");
     if (done.length > 0) {
       await tx.task.updateMany({
-        where: { id: { in: done }, userId },
+        where: { id: { in: done }, userId, status: { in: open } },
         data: { status: "DONE" },
       });
     }
@@ -1335,7 +1347,7 @@ export async function endSession(
     const partial = byOutcome("PARTIAL");
     if (partial.length > 0) {
       await tx.task.updateMany({
-        where: { id: { in: partial }, userId },
+        where: { id: { in: partial }, userId, status: { in: open } },
         data: { status: "IN_PROGRESS" },
       });
     }

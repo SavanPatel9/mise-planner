@@ -152,15 +152,56 @@ interface DeleteManyArgs {
 }
 
 /**
- * The statements `updateTask` issues *inside* its transaction. Narrowed to
- * those two so the transaction callback cannot reach for a client that is not
- * the transactional one.
+ * `deleteTask`'s history probes: is there any `SessionTask` / `SessionSegment`
+ * row for this task? Neither table has a `userId` column, so the session
+ * relation is their only route to the user — the same scoping
+ * `services/sessions.ts` gives every child read. Only the answer is wanted, so
+ * each `select` is a key column alone.
+ */
+interface TaskHistoryWhere {
+  taskId: string;
+  session: UserScope;
+}
+
+interface ProbeSessionTaskArgs {
+  where: TaskHistoryWhere;
+  select: { taskId: true };
+}
+
+interface ProbeSessionSegmentArgs {
+  where: TaskHistoryWhere;
+  select: { id: true };
+}
+
+/**
+ * The statements `updateTask` and `deleteTask` issue *inside* their
+ * transactions. Narrowed to those so a transaction callback cannot reach for a
+ * client that is not the transactional one.
+ *
+ * `$queryRaw` is here for exactly one statement — the row lock at the top of
+ * `deleteTask` — and is typed as the tagged-template form only, so a
+ * string-built query does not typecheck.
  */
 export interface TaskTransactionClient {
   task: {
     updateMany: (args: UpdateManyArgs) => Promise<{ count: number }>;
     findFirst: (args: FindFirstArgs) => Promise<TaskRow | null>;
+    deleteMany: (args: DeleteManyArgs) => Promise<{ count: number }>;
   };
+  sessionTask: {
+    findFirst: (
+      args: ProbeSessionTaskArgs,
+    ) => Promise<{ taskId: string } | null>;
+  };
+  sessionSegment: {
+    findFirst: (
+      args: ProbeSessionSegmentArgs,
+    ) => Promise<{ id: string } | null>;
+  };
+  $queryRaw: (
+    query: TemplateStringsArray,
+    ...values: string[]
+  ) => Promise<unknown>;
 }
 
 /**
@@ -173,7 +214,6 @@ export interface TaskClient {
     findMany: (args: FindManyArgs) => Promise<TaskRow[]>;
     create: (args: CreateArgs) => Promise<TaskRow>;
     createManyAndReturn: (args: CreateManyTasksArgs) => Promise<TaskRow[]>;
-    deleteMany: (args: DeleteManyArgs) => Promise<{ count: number }>;
   };
   $transaction: <T>(
     run: (tx: TaskTransactionClient) => Promise<T>,
@@ -375,16 +415,110 @@ export async function updateTask(
   });
 }
 
-/** Deletes a task. Throws a 404 when the pair matches nothing. */
+/**
+ * The status a delete converts a task with session history to. Checked against
+ * the shared union, like `MANUAL` above.
+ */
+const DROPPED = "DROPPED" satisfies TaskStatus;
+
+/**
+ * Deletes a task — or, when it has focus-session history, moves it to
+ * `DROPPED` instead. Returns `null` for the hard delete and the stored task
+ * for the conversion; throws a 404 when the pair matches nothing.
+ *
+ * The policy: a task with at least one `SessionTask` or `SessionSegment` row is
+ * never hard-deleted. Both tables cascade from `Task`, so deleting such a task
+ * would empty a running session's task set (an end is then refused on every
+ * possible body, and no new session can start), cut a switched session's
+ * segment chain, and erase the task's time and outcomes from past days'
+ * summaries. A task that was never worked has nothing to lose and is deleted
+ * exactly as before — its `PlanBlock` rows cascade with it.
+ *
+ * The schema is deliberately unchanged: the cascade on those two relations
+ * stays in the database and becomes unreachable instead. That holds because
+ * this API is the single writer of `Task` rows and this function is its only
+ * `Task` delete; a delete issued by any other route — or by hand — would still
+ * cascade. (Deleting a `User` cascades through everything, which is the point
+ * of that one.)
+ *
+ * A converted task is already-`DROPPED` on a second delete, takes the same
+ * path and returns the same shape, so the call is idempotent — and a dropped
+ * task with history can therefore never be removed.
+ */
 export async function deleteTask(
   userId: string,
   id: string,
   client: TaskClient = prisma,
-): Promise<void> {
-  // `deleteMany`, not `delete`: same reason as `updateTask`'s `updateMany`, and
-  // it reports a count instead of throwing Prisma's own not-found error.
-  const { count } = await client.task.deleteMany({ where: { id, userId } });
-  if (count === 0) {
-    throw taskNotFound();
-  }
+): Promise<Task | null> {
+  return client.$transaction(async (tx) => {
+    // The lock comes first, and it is what makes check-then-delete safe. At
+    // Postgres's default READ COMMITTED, a `startSession` that commits its
+    // `SessionTask` insert after the history check below and before the delete
+    // would have that row cascaded away — the very defect this function
+    // exists to close. `FOR UPDATE` on the task row conflicts with the
+    // `FOR KEY SHARE` lock a child-row insert takes on its parent through the
+    // foreign key, so a session start already past its insert finishes before
+    // this statement returns (and the probes below, each a fresh snapshot, see
+    // what it wrote), while one that inserts later waits for this transaction
+    // and then finds the row either gone (a foreign-key error, nothing
+    // written) or dropped.
+    //
+    // Raw SQL — the only raw statement in the API — because Prisma's query
+    // builder has no row-lock clause. A tagged template, so both values are
+    // bound parameters; nothing here is concatenated. Scoped by the
+    // `[id, userId]` pair like every other statement in this module, so
+    // someone else's task is not even locked.
+    const locked =
+      await tx.$queryRaw`SELECT id FROM "Task" WHERE id = ${id} AND "userId" = ${userId} FOR UPDATE`;
+    if (!Array.isArray(locked) || locked.length === 0) {
+      throw taskNotFound();
+    }
+
+    const inSession = await tx.sessionTask.findFirst({
+      where: { taskId: id, session: { userId } },
+      select: { taskId: true },
+    });
+    // A segment without a `SessionTask` is not a state this API writes, but the
+    // schema allows it, and it is measured time all the same — so it is asked
+    // about rather than assumed away. Skipped when the first probe has already
+    // answered.
+    const hasHistory =
+      inSession !== null ||
+      (await tx.sessionSegment.findFirst({
+        where: { taskId: id, session: { userId } },
+        select: { id: true },
+      })) !== null;
+
+    if (!hasHistory) {
+      // `deleteMany`, not `delete`: same reason as `updateTask`'s `updateMany`,
+      // and it reports a count instead of throwing Prisma's own not-found
+      // error.
+      const { count } = await tx.task.deleteMany({ where: { id, userId } });
+      if (count === 0) {
+        // Unreachable while the transaction holds the row's lock; a 404 rather
+        // than an assertion, as in `updateTask`.
+        throw taskNotFound();
+      }
+
+      return null;
+    }
+
+    const { count } = await tx.task.updateMany({
+      where: { id, userId },
+      data: { status: DROPPED },
+    });
+    if (count === 0) {
+      throw taskNotFound();
+    }
+
+    const row = await tx.task.findFirst({
+      where: { id, userId },
+      select: TASK_SELECT,
+    });
+    if (row === null) {
+      throw taskNotFound();
+    }
+
+    return toTaskDto(row);
+  });
 }

@@ -7,7 +7,10 @@
 // Mounted below the `requireAuth` line in `app.ts`, so `userIdOf` always has a
 // session user to report. A client has no way to name the user it acts as: no
 // handler here reads a user id out of the request.
-import type { BulkCreateTasksResponse } from "@mise/shared";
+import type {
+  BulkCreateTasksResponse,
+  DeleteTaskConvertedResponse,
+} from "@mise/shared";
 import { Router } from "express";
 
 import { userIdOf } from "../auth/requireAuth.js";
@@ -80,7 +83,19 @@ tasksRouter.patch("/:id", validateTaskId, validateUpdate, async (req, res) => {
 });
 
 tasksRouter.delete("/:id", validateTaskId, async (req, res) => {
-  await deleteTask(userIdOf(req), validateTaskId.data(req).id);
+  const converted = await deleteTask(
+    userIdOf(req),
+    validateTaskId.data(req).id,
+  );
 
-  res.status(204).end();
+  // Two successes, told apart by status: nothing left to describe after a hard
+  // delete, while a task with session history was moved to `DROPPED` instead
+  // and comes back so the client can show where it went.
+  if (converted === null) {
+    res.status(204).end();
+    return;
+  }
+
+  const body: DeleteTaskConvertedResponse = { task: converted };
+  res.json(body);
 });

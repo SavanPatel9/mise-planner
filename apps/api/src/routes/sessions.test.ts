@@ -2757,6 +2757,13 @@ describe("the sessions router", () => {
       return Date.parse(segment.endedAt ?? "") - Date.parse(segment.startedAt);
     }
 
+    /**
+     * The gate both status writes carry: only a task that is still open takes
+     * a status from its outcome, so one closed while the session ran stays
+     * closed.
+     */
+    const OPEN_ONLY = { in: ["TODO", "IN_PROGRESS"] };
+
     /** Every segment statement of an end that writes. */
     const SEGMENT_WRITES: TxMethod[] = [
       "sessionSegment.updateMany",
@@ -2967,11 +2974,11 @@ describe("the sessions router", () => {
       // one grouped write scoped by `userId`.
       expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(2);
       expect(nthArg(db.txTaskUpdateMany, 0)).toEqual({
-        where: { id: { in: [TASK_A] }, userId: USER_ID },
+        where: { id: { in: [TASK_A] }, userId: USER_ID, status: OPEN_ONLY },
         data: { status: "DONE" },
       });
       expect(nthArg(db.txTaskUpdateMany, 1)).toEqual({
-        where: { id: { in: [TASK_B] }, userId: USER_ID },
+        where: { id: { in: [TASK_B] }, userId: USER_ID, status: OPEN_ONLY },
         data: { status: "IN_PROGRESS" },
       });
 
@@ -3732,7 +3739,7 @@ describe("the sessions router", () => {
       expect(response.status).toBe(200);
       expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(1);
       expect(lastArg(db.txTaskUpdateMany)).toEqual({
-        where: { id: { in: [TASK_A] }, userId: USER_ID },
+        where: { id: { in: [TASK_A] }, userId: USER_ID, status: OPEN_ONLY },
         data: { status: "DONE" },
       });
     });
@@ -3757,14 +3764,105 @@ describe("the sessions router", () => {
       // order inside each group.
       expect(db.txTaskUpdateMany).toHaveBeenCalledTimes(2);
       expect(nthArg(db.txTaskUpdateMany, 0)).toEqual({
-        where: { id: { in: [TASK_A, TASK_B] }, userId: USER_ID },
+        where: {
+          id: { in: [TASK_A, TASK_B] },
+          userId: USER_ID,
+          status: OPEN_ONLY,
+        },
         data: { status: "DONE" },
       });
       expect(nthArg(db.txTaskUpdateMany, 1)).toEqual({
-        where: { id: { in: [TASK_C] }, userId: USER_ID },
+        where: { id: { in: [TASK_C] }, userId: USER_ID, status: OPEN_ONLY },
         data: { status: "IN_PROGRESS" },
       });
     });
+
+    for (const outcome of ["DONE", "PARTIAL"] as const) {
+      it(`leaves a task dropped mid-session DROPPED when its outcome is ${outcome}`, async () => {
+        const { app, cookie } = await signedInApp();
+        armEndableSession(SESSION_TASK_IDS, switchedChain());
+        // `TASK_A` was dropped while the session ran — what a delete does to a
+        // task with session history. The store applies the write the way
+        // Postgres would: only to rows the `where` matches, status included.
+        const statuses = new Map<string, TaskStatus>([
+          [TASK_A, "DROPPED"],
+          [TASK_B, "IN_PROGRESS"],
+        ]);
+        db.txTaskUpdateMany.mockImplementation(
+          ({
+            where,
+            data,
+          }: {
+            where: {
+              id: { in: string[] };
+              userId: string;
+              status?: { in: TaskStatus[] };
+            };
+            data: { status: TaskStatus };
+          }) => {
+            const matched =
+              where.userId === USER_ID
+                ? where.id.in.filter((id) => {
+                    const status = statuses.get(id);
+
+                    return (
+                      status !== undefined &&
+                      (where.status === undefined ||
+                        where.status.in.includes(status))
+                    );
+                  })
+                : [];
+            for (const id of matched) {
+              statuses.set(id, data.status);
+            }
+
+            return Promise.resolve({ count: matched.length });
+          },
+        );
+
+        const response = await request(app)
+          .post(END_PATH)
+          .set("Cookie", cookie)
+          .send({
+            tasks: [
+              { taskId: TASK_A, outcome, note: NOTE_A },
+              { taskId: TASK_B, outcome },
+            ],
+          } satisfies EndSessionInput);
+
+        // The session ends normally with the dropped task in its outcome set,
+        // and what was said about it is recorded on the session's own row.
+        expect(response.status).toBe(200);
+        expect((response.body as EndedSessionDto).tasks).toEqual([
+          recordedSessionTaskDto(TASK_A, outcome, NOTE_A),
+          recordedSessionTaskDto(TASK_B, outcome),
+        ]);
+        expect(nthArg(db.txSessionTaskUpdateMany, 0)).toEqual({
+          where: {
+            sessionId: SESSION_ID,
+            taskId: TASK_A,
+            session: { userId: USER_ID },
+          },
+          data: { outcome, note: NOTE_A },
+        });
+
+        // But the outcome does not re-open it: the status write is gated on
+        // the task still being open, so the dropped one is skipped while the
+        // open one beside it in the same statement is settled.
+        expect(lastArg(db.txTaskUpdateMany)).toEqual({
+          where: {
+            id: { in: [TASK_A, TASK_B] },
+            userId: USER_ID,
+            status: OPEN_ONLY,
+          },
+          data: { status: outcome === "DONE" ? "DONE" : "IN_PROGRESS" },
+        });
+        expect(statuses.get(TASK_A)).toBe("DROPPED");
+        expect(statuses.get(TASK_B)).toBe(
+          outcome === "DONE" ? "DONE" : "IN_PROGRESS",
+        );
+      });
+    }
 
     it("validates the id ahead of the body", async () => {
       const { app, cookie } = await signedInApp();

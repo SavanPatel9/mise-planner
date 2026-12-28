@@ -35,6 +35,7 @@ export type {
   BulkCreateTasksInput,
   BulkCreateTasksResponse,
   CreateTaskInput,
+  DeleteTaskConvertedResponse,
   Task,
   TaskPriority,
   TaskSource,

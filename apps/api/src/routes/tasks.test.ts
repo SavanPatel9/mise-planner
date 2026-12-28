@@ -23,17 +23,26 @@ const db = vi.hoisted(() => ({
   // The bulk route's one statement. Armed below to echo the rows it was given,
   // so the response is a function of the request rather than a canned list.
   createManyAndReturn: vi.fn(),
-  // The outer client's two transactional statements: never expected to run,
-  // since `updateTask` must issue both through the transaction client. Kept
-  // distinct from the `tx*` spies below precisely so that can be asserted, and
-  // deliberately left unarmed — one escaping the transaction then rejects on an
-  // undefined result instead of quietly answering like the `tx*` double would.
+  // The outer client's transactional statements: never expected to run, since
+  // `updateTask` and `deleteTask` must issue theirs through the transaction
+  // client. Kept distinct from the `tx*` spies below precisely so that can be
+  // asserted, and deliberately left unarmed — one escaping the transaction then
+  // rejects on an undefined result instead of quietly answering like the `tx*`
+  // double would.
   updateMany: vi.fn(),
   findFirst: vi.fn(),
   deleteMany: vi.fn(),
+  queryRaw: vi.fn(),
+  sessionTaskFindFirst: vi.fn(),
+  sessionSegmentFindFirst: vi.fn(),
   transaction: vi.fn(),
   txUpdateMany: vi.fn(),
   txFindFirst: vi.fn(),
+  txDeleteMany: vi.fn(),
+  // `deleteTask`'s row lock and its two history probes.
+  txQueryRaw: vi.fn(),
+  txSessionTaskFindFirst: vi.fn(),
+  txSessionSegmentFindFirst: vi.fn(),
 }));
 
 vi.mock("@mise/db", () => ({
@@ -47,15 +56,25 @@ vi.mock("@mise/db", () => ({
       findFirst: db.findFirst,
       deleteMany: db.deleteMany,
     },
+    sessionTask: { findFirst: db.sessionTaskFindFirst },
+    sessionSegment: { findFirst: db.sessionSegmentFindFirst },
+    $queryRaw: db.queryRaw,
     $transaction: db.transaction,
   },
 }));
 
-import type { Task, TaskSource, TaskStatus } from "@mise/shared";
+import type {
+  EndSessionInput,
+  Task,
+  TaskSource,
+  TaskStatus,
+} from "@mise/shared";
 
 import { createApp } from "../app.js";
 import { configurePassport } from "../auth/passport.js";
 import { SESSION_COOKIE_NAME } from "../auth/session.js";
+import type { SessionTransactionClient } from "../services/sessions.js";
+import { endSession } from "../services/sessions.js";
 import type { TaskTransactionClient } from "../services/tasks.js";
 
 const USER_ID = "user-cuid-m3t2";
@@ -178,15 +197,21 @@ function updateManyCount({
 
 /** Which statement ran on which transaction client, in order. */
 interface TxCall {
-  method: "updateMany" | "findFirst";
+  method:
+    | "updateMany"
+    | "findFirst"
+    | "deleteMany"
+    | "$queryRaw"
+    | "sessionTask.findFirst"
+    | "sessionSegment.findFirst";
   tx: TaskTransactionClient;
 }
 
 const txCalls: TxCall[] = [];
 
 /**
- * The transaction client both callers see: the task service's two statements
- * plus the rollover's claim on the user row.
+ * The transaction client both callers see: the task service's statements plus
+ * the rollover's claim on the user row.
  */
 type TxDouble = TaskTransactionClient & {
   user: {
@@ -197,9 +222,10 @@ type TxDouble = TaskTransactionClient & {
 
 /**
  * The `$transaction` double: builds a fresh transaction client per call whose
- * two statements delegate to the `tx*` spies while recording the client they
- * ran on. That record is what lets a test prove both halves of an update
- * shared one transaction instead of one of them escaping to the outer client.
+ * statements delegate to the `tx*` spies while recording the client they ran
+ * on. That record is what lets a test prove every statement of an update or a
+ * delete shared one transaction instead of one of them escaping to the outer
+ * client.
  */
 function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
   const tx: TxDouble = {
@@ -220,6 +246,30 @@ function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
         txCalls.push({ method: "findFirst", tx });
         return db.txFindFirst(args) as Promise<TaskRow | null>;
       },
+      deleteMany: (args) => {
+        txCalls.push({ method: "deleteMany", tx });
+        return db.txDeleteMany(args) as Promise<{ count: number }>;
+      },
+    },
+    sessionTask: {
+      findFirst: (args) => {
+        txCalls.push({ method: "sessionTask.findFirst", tx });
+        return db.txSessionTaskFindFirst(args) as Promise<{
+          taskId: string;
+        } | null>;
+      },
+    },
+    sessionSegment: {
+      findFirst: (args) => {
+        txCalls.push({ method: "sessionSegment.findFirst", tx });
+        return db.txSessionSegmentFindFirst(args) as Promise<{
+          id: string;
+        } | null>;
+      },
+    },
+    $queryRaw: (query, ...values) => {
+      txCalls.push({ method: "$queryRaw", tx });
+      return db.txQueryRaw(query, ...values) as Promise<unknown>;
     },
   };
 
@@ -240,8 +290,15 @@ function taskSpies(): Mock[] {
     db.updateMany,
     db.findFirst,
     db.deleteMany,
+    db.queryRaw,
+    db.sessionTaskFindFirst,
+    db.sessionSegmentFindFirst,
     db.txUpdateMany,
     db.txFindFirst,
+    db.txDeleteMany,
+    db.txQueryRaw,
+    db.txSessionTaskFindFirst,
+    db.txSessionSegmentFindFirst,
   ];
 }
 
@@ -366,10 +423,15 @@ describe("the tasks router", () => {
     db.findMany.mockResolvedValue([]);
     db.create.mockResolvedValue(taskRow());
     db.createManyAndReturn.mockImplementation(bulkCreatedRows);
-    db.deleteMany.mockResolvedValue({ count: 1 });
     db.transaction.mockImplementation(runInTransaction);
     db.txUpdateMany.mockImplementation(updateManyCount);
     db.txFindFirst.mockResolvedValue(taskRow());
+    // A delete's steady state: the lock finds the row, and the task was never
+    // in a session, so it is hard-deleted.
+    db.txQueryRaw.mockResolvedValue([{ id: TASK_ID }]);
+    db.txSessionTaskFindFirst.mockResolvedValue(null);
+    db.txSessionSegmentFindFirst.mockResolvedValue(null);
+    db.txDeleteMany.mockResolvedValue({ count: 1 });
   });
 
   afterEach(() => {
@@ -916,7 +978,41 @@ describe("the tasks router", () => {
   });
 
   describe("deleting", () => {
-    it("answers 204 with an empty body", async () => {
+    /** The SQL text of the lock statement, with `?` where a value is bound. */
+    function lockSql(): string {
+      const strings = lastArg<TemplateStringsArray>(db.txQueryRaw);
+
+      return strings.join("?").replace(/\s+/g, " ").trim();
+    }
+
+    /** The values the lock statement bound, in order. */
+    function lockValues(): unknown[] {
+      return db.txQueryRaw.mock.calls.at(-1)?.slice(1) ?? [];
+    }
+
+    /** Nothing a delete issues may escape to the outer client. */
+    function expectNothingOutsideTransaction(): void {
+      for (const spy of [
+        db.queryRaw,
+        db.sessionTaskFindFirst,
+        db.sessionSegmentFindFirst,
+        db.deleteMany,
+        db.updateMany,
+        db.findFirst,
+      ]) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    }
+
+    /** Every statement of the request ran on one transaction client. */
+    function expectOneTransactionClient(): void {
+      expect(txCalls.length).toBeGreaterThan(0);
+      for (const call of txCalls) {
+        expect(call.tx).toBe(txCalls[0]?.tx);
+      }
+    }
+
+    it("hard-deletes a never-worked task: 204 with an empty body", async () => {
       const { app, cookie } = await signedInApp();
 
       const response = await request(app)
@@ -925,23 +1021,643 @@ describe("the tasks router", () => {
 
       expect(response.status).toBe(204);
       expect(response.text).toBe("");
-      expect(db.deleteMany).toHaveBeenCalledWith({
+      expect(db.txDeleteMany).toHaveBeenCalledTimes(1);
+      expect(db.txDeleteMany).toHaveBeenCalledWith({
         where: { id: TASK_ID, userId: USER_ID },
+      });
+      // Nothing was converted, and the delete ran inside the transaction —
+      // the day rollover's and the delete's own are the two opened.
+      expect(db.txUpdateMany).not.toHaveBeenCalled();
+      expect(db.transaction).toHaveBeenCalledTimes(2);
+      expectNothingOutsideTransaction();
+    });
+
+    it("locks the row before it reads history, all on one transaction client", async () => {
+      const { app, cookie } = await signedInApp();
+
+      await request(app)
+        .delete(`/api/tasks/${TASK_ID}`)
+        .set("Cookie", cookie)
+        .expect(204);
+
+      // The order is the race fix: a history read ahead of the lock could be
+      // stale by the time the delete runs, and a concurrent session start's
+      // `SessionTask` row would be cascaded away.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "$queryRaw",
+        "sessionTask.findFirst",
+        "sessionSegment.findFirst",
+        "deleteMany",
+      ]);
+      expectOneTransactionClient();
+      expectNothingOutsideTransaction();
+
+      // A row lock on this user's task and nothing else, with both values
+      // bound rather than written into the text.
+      expect(lockSql()).toBe(
+        'SELECT id FROM "Task" WHERE id = ? AND "userId" = ? FOR UPDATE',
+      );
+      expect(lockValues()).toEqual([TASK_ID, USER_ID]);
+
+      // Both probes reach the user through the session relation — neither
+      // table has a `userId` column of its own.
+      expect(db.txSessionTaskFindFirst).toHaveBeenCalledWith({
+        where: { taskId: TASK_ID, session: { userId: USER_ID } },
+        select: { taskId: true },
+      });
+      expect(db.txSessionSegmentFindFirst).toHaveBeenCalledWith({
+        where: { taskId: TASK_ID, session: { userId: USER_ID } },
+        select: { id: true },
       });
     });
 
-    it("answers 404 when the pair matches no row", async () => {
+    const HISTORIES: {
+      label: string;
+      sessionTask: { taskId: string } | null;
+      segment: { id: string } | null;
+    }[] = [
+      {
+        label: "a SessionTask row only",
+        sessionTask: { taskId: TASK_ID },
+        segment: null,
+      },
+      {
+        label: "a SessionSegment row only",
+        sessionTask: null,
+        segment: { id: "segment-cuid-m8t1" },
+      },
+      {
+        label: "both a SessionTask and a SessionSegment row",
+        sessionTask: { taskId: TASK_ID },
+        segment: { id: "segment-cuid-m8t1" },
+      },
+    ];
+
+    for (const { label, sessionTask, segment } of HISTORIES) {
+      it(`converts a task with ${label} to DROPPED instead of deleting it`, async () => {
+        const { app, cookie } = await signedInApp();
+        db.txSessionTaskFindFirst.mockResolvedValue(sessionTask);
+        db.txSessionSegmentFindFirst.mockResolvedValue(segment);
+        db.txFindFirst.mockResolvedValue(taskRow({ status: "DROPPED" }));
+
+        const response = await request(app)
+          .delete(`/api/tasks/${TASK_ID}`)
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(200);
+        expect(response.headers["content-type"]).toMatch(/application\/json/);
+        expect(response.body).toEqual({ task: taskDto({ status: "DROPPED" }) });
+
+        // No delete statement at all — on either client — so nothing can have
+        // cascaded into the session tables.
+        expect(db.txDeleteMany).not.toHaveBeenCalled();
+        expect(db.deleteMany).not.toHaveBeenCalled();
+
+        expect(db.txUpdateMany).toHaveBeenCalledTimes(1);
+        expect(db.txUpdateMany).toHaveBeenCalledWith({
+          where: { id: TASK_ID, userId: USER_ID },
+          data: { status: "DROPPED" },
+        });
+        // Lock, probe(s), write, read-back: one transaction client throughout.
+        expect(txCalls[0]?.method).toBe("$queryRaw");
+        expect(txCalls.slice(-2).map((call) => call.method)).toEqual([
+          "updateMany",
+          "findFirst",
+        ]);
+        expectOneTransactionClient();
+        expectNothingOutsideTransaction();
+      });
+    }
+
+    it("answers an already-DROPPED task with history in the same 200 shape", async () => {
       const { app, cookie } = await signedInApp();
-      db.deleteMany.mockResolvedValue({ count: 0 });
+      db.txSessionTaskFindFirst.mockResolvedValue({ taskId: TASK_ID });
+      db.txFindFirst.mockResolvedValue(taskRow({ status: "DROPPED" }));
+
+      const first = await request(app)
+        .delete(`/api/tasks/${TASK_ID}`)
+        .set("Cookie", cookie);
+      const second = await request(app)
+        .delete(`/api/tasks/${TASK_ID}`)
+        .set("Cookie", cookie);
+
+      // Idempotent: the second delete finds the task already dropped, takes the
+      // same path and says the same thing.
+      expect(first.status).toBe(200);
+      expect(second.status).toBe(200);
+      expect(second.body).toEqual(first.body);
+      expect(second.body).toEqual({ task: taskDto({ status: "DROPPED" }) });
+      expect(db.txDeleteMany).not.toHaveBeenCalled();
+    });
+
+    it("answers 404 when the pair matches no row, and runs nothing after the lock", async () => {
+      const { app, cookie } = await signedInApp();
+      db.txQueryRaw.mockResolvedValue([]);
 
       const response = await request(app)
         .delete(`/api/tasks/${TASK_ID}`)
         .set("Cookie", cookie);
 
-      // Worded exactly like the path-less 404: a count of 0 is no oracle for
-      // whether the row exists under another user.
+      // Worded exactly like the path-less 404: an empty lock result is no
+      // oracle for whether the row exists under another user.
       expect(response.status).toBe(404);
       expect(response.body).toEqual({ error: "Not Found" });
+      expect(txCalls.map((call) => call.method)).toEqual(["$queryRaw"]);
+      expectNothingOutsideTransaction();
+    });
+
+    /*
+     * The three audit regressions (F1–F3). Each runs the real delete against a
+     * small in-memory copy of the four tables it could reach, with the
+     * *cascade wired in*: a `task.deleteMany` that matched would take the
+     * task's `SessionTask` and `SessionSegment` rows with it, exactly as the
+     * schema's `onDelete: Cascade` does. So these fail the way production did
+     * if the delete ever goes back to deleting — not merely because a spy was
+     * called.
+     *
+     * What a double cannot show is what Postgres itself does with the lock or
+     * the cascade; that is the live check's job.
+     */
+    describe("with session history (F1–F3)", () => {
+      const SESSION_ID = "session-cuid-m8t1";
+      const TASK_B_ID = "task-cuid-m8t1-b";
+      const STARTED_AT = new Date("2026-12-28T14:00:00.000Z");
+      const SWITCHED_AT = new Date("2026-12-28T14:10:00.000Z");
+      const ENDED_AT = new Date("2026-12-28T14:50:00.000Z");
+      const END_AT = new Date("2026-12-28T15:00:00.000Z");
+
+      type SessionRow = NonNullable<
+        Awaited<ReturnType<SessionTransactionClient["session"]["findFirst"]>>
+      >;
+      type SegmentRow = NonNullable<
+        Awaited<
+          ReturnType<SessionTransactionClient["sessionSegment"]["findFirst"]>
+        >
+      >;
+
+      interface StoredSessionTask {
+        sessionId: string;
+        taskId: string;
+        outcome: EndSessionInput["tasks"][number]["outcome"] | null;
+        note: string | null;
+      }
+
+      /** The rows a delete or an end could read or write, all one user's. */
+      interface World {
+        tasks: TaskRow[];
+        session: SessionRow;
+        sessionTasks: StoredSessionTask[];
+        segments: SegmentRow[];
+      }
+
+      let world: World;
+
+      function segmentRow(
+        id: string,
+        taskId: string,
+        startedAt: Date,
+        endedAt: Date | null,
+      ): SegmentRow {
+        return { id, taskId, startedAt, endedAt };
+      }
+
+      /** Points the task service's transaction spies at `world`. */
+      function armWorld(initial: World): void {
+        world = initial;
+
+        db.txQueryRaw.mockImplementation(
+          (_strings: TemplateStringsArray, id: string, userId: string) =>
+            Promise.resolve(
+              userId === USER_ID
+                ? world.tasks
+                    .filter((row) => row.id === id)
+                    .map((row) => ({ id: row.id }))
+                : [],
+            ),
+        );
+        db.txSessionTaskFindFirst.mockImplementation(
+          ({
+            where,
+          }: {
+            where: { taskId: string; session: { userId: string } };
+          }) => {
+            const row =
+              where.session.userId === USER_ID
+                ? world.sessionTasks.find((st) => st.taskId === where.taskId)
+                : undefined;
+
+            return Promise.resolve(
+              row === undefined ? null : { taskId: row.taskId },
+            );
+          },
+        );
+        db.txSessionSegmentFindFirst.mockImplementation(
+          ({
+            where,
+          }: {
+            where: { taskId: string; session: { userId: string } };
+          }) => {
+            const row =
+              where.session.userId === USER_ID
+                ? world.segments.find((seg) => seg.taskId === where.taskId)
+                : undefined;
+
+            return Promise.resolve(row === undefined ? null : { id: row.id });
+          },
+        );
+        db.txDeleteMany.mockImplementation(
+          ({ where }: { where: { id: string; userId: string } }) => {
+            const before = world.tasks.length;
+            if (where.userId === USER_ID) {
+              world.tasks = world.tasks.filter((row) => row.id !== where.id);
+              // `onDelete: Cascade` on both relations.
+              world.sessionTasks = world.sessionTasks.filter(
+                (st) => st.taskId !== where.id,
+              );
+              world.segments = world.segments.filter(
+                (seg) => seg.taskId !== where.id,
+              );
+            }
+
+            return Promise.resolve({ count: before - world.tasks.length });
+          },
+        );
+        db.txUpdateMany.mockImplementation(
+          ({
+            where,
+            data,
+          }: {
+            where: { id: string; userId: string };
+            data: Partial<TaskRow>;
+          }) => {
+            const row =
+              where.userId === USER_ID
+                ? world.tasks.find((candidate) => candidate.id === where.id)
+                : undefined;
+            if (row === undefined) {
+              return Promise.resolve({ count: 0 });
+            }
+            Object.assign(row, data);
+
+            return Promise.resolve({ count: 1 });
+          },
+        );
+        db.txFindFirst.mockImplementation(
+          ({ where }: { where: { id: string; userId: string } }) => {
+            const row =
+              where.userId === USER_ID
+                ? world.tasks.find((candidate) => candidate.id === where.id)
+                : undefined;
+
+            return Promise.resolve(row === undefined ? null : { ...row });
+          },
+        );
+      }
+
+      /** A deep copy of the two session tables, to compare before and after. */
+      function sessionTables(): Pick<World, "sessionTasks" | "segments"> {
+        return structuredClone({
+          sessionTasks: world.sessionTasks,
+          segments: world.segments,
+        });
+      }
+
+      function unexpected(name: string) {
+        return (): never => {
+          throw new Error(`endSession issued an unexpected ${name}`);
+        };
+      }
+
+      /**
+       * A session-service client over the same `world`, implementing the
+       * statements an end issues and honouring the gates their `where`s carry.
+       * The even split's two statements are left unexpected on purpose: none of
+       * these sessions may be split.
+       */
+      function sessionClient(): {
+        $transaction: <T>(
+          run: (tx: SessionTransactionClient) => Promise<T>,
+        ) => Promise<T>;
+      } {
+        const tx: SessionTransactionClient = {
+          session: {
+            findFirst: ({ where }) =>
+              Promise.resolve(
+                where.userId === USER_ID &&
+                  "id" in where &&
+                  where.id === world.session.id
+                  ? { ...world.session }
+                  : null,
+              ),
+            create: unexpected("session.create"),
+            updateMany: ({ where, data }) => {
+              if (
+                where.userId !== USER_ID ||
+                where.id !== world.session.id ||
+                world.session.endedAt !== null
+              ) {
+                return Promise.resolve({ count: 0 });
+              }
+              Object.assign(world.session, data);
+
+              return Promise.resolve({ count: 1 });
+            },
+          },
+          sessionTask: {
+            findFirst: unexpected("sessionTask.findFirst"),
+            findMany: ({ where }) =>
+              Promise.resolve(
+                "sessionId" in where &&
+                  typeof where.sessionId === "string" &&
+                  where.session.userId === USER_ID
+                  ? world.sessionTasks
+                      .filter((st) => st.sessionId === where.sessionId)
+                      .flatMap((st) => {
+                        const task = world.tasks.find(
+                          (row) => row.id === st.taskId,
+                        );
+
+                        return task === undefined
+                          ? []
+                          : [
+                              {
+                                taskId: st.taskId,
+                                outcome: st.outcome,
+                                note: st.note,
+                                task: {
+                                  id: task.id,
+                                  title: task.title,
+                                  project: task.project,
+                                  estimateMin: task.estimateMin,
+                                  priority: task.priority,
+                                },
+                              },
+                            ];
+                      })
+                  : [],
+              ),
+            createMany: unexpected("sessionTask.createMany"),
+            updateMany: ({ where, data }) => {
+              const row =
+                where.session.userId === USER_ID
+                  ? world.sessionTasks.find(
+                      (st) =>
+                        st.sessionId === where.sessionId &&
+                        st.taskId === where.taskId,
+                    )
+                  : undefined;
+              if (row === undefined) {
+                return Promise.resolve({ count: 0 });
+              }
+              row.outcome = data.outcome;
+              row.note = data.note;
+
+              return Promise.resolve({ count: 1 });
+            },
+          },
+          sessionSegment: {
+            findFirst: ({ where }) =>
+              Promise.resolve(
+                where.session.userId === USER_ID
+                  ? (world.segments.find((seg) => seg.endedAt === null) ?? null)
+                  : null,
+              ),
+            findMany: ({ where }) =>
+              Promise.resolve(
+                where.session.userId === USER_ID
+                  ? world.segments.map((seg) => ({ ...seg }))
+                  : [],
+              ),
+            create: unexpected("sessionSegment.create"),
+            createMany: unexpected("sessionSegment.createMany"),
+            updateMany: ({ where, data }) => {
+              const open =
+                where.session.userId === USER_ID
+                  ? world.segments.filter((seg) => seg.endedAt === null)
+                  : [];
+              for (const seg of open) {
+                seg.endedAt = data.endedAt;
+              }
+
+              return Promise.resolve({ count: open.length });
+            },
+            deleteMany: unexpected("sessionSegment.deleteMany"),
+          },
+          task: {
+            findMany: unexpected("task.findMany"),
+            updateMany: ({ where, data }) => {
+              const matched =
+                where.userId === USER_ID
+                  ? world.tasks.filter(
+                      (row) =>
+                        where.id.in.includes(row.id) &&
+                        where.status.in.includes(row.status),
+                    )
+                  : [];
+              for (const row of matched) {
+                row.status = data.status;
+              }
+
+              return Promise.resolve({ count: matched.length });
+            },
+          },
+        };
+
+        return { $transaction: (run) => run(tx) };
+      }
+
+      it("F1: deleting a running session's only task converts it, and the session still ends", async () => {
+        const { app, cookie } = await signedInApp();
+        armWorld({
+          tasks: [taskRow()],
+          session: {
+            id: SESSION_ID,
+            plannedMin: 50,
+            startedAt: STARTED_AT,
+            endedAt: null,
+          },
+          sessionTasks: [
+            {
+              sessionId: SESSION_ID,
+              taskId: TASK_ID,
+              outcome: null,
+              note: null,
+            },
+          ],
+          segments: [segmentRow("segment-1", TASK_ID, STARTED_AT, null)],
+        });
+
+        const response = await request(app)
+          .delete(`/api/tasks/${TASK_ID}`)
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(200);
+        expect(response.body.task.status).toBe("DROPPED");
+        expect(db.txDeleteMany).not.toHaveBeenCalled();
+        // The session's task set is intact — emptied, every end body would be
+        // refused (`min(1)` against set equality) and no session could start.
+        expect(world.sessionTasks).toHaveLength(1);
+
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(END_AT);
+          const ended = await endSession(
+            USER_ID,
+            SESSION_ID,
+            { tasks: [{ taskId: TASK_ID, outcome: "DONE", note: "Wrapped" }] },
+            sessionClient(),
+          );
+
+          expect(ended.endedAt).toBe(END_AT.toISOString());
+          expect(ended.tasks).toHaveLength(1);
+          expect(ended.tasks[0]).toMatchObject({
+            taskId: TASK_ID,
+            outcome: "DONE",
+            note: "Wrapped",
+          });
+          expect(ended.segments).toEqual([
+            {
+              id: "segment-1",
+              taskId: TASK_ID,
+              startedAt: STARTED_AT.toISOString(),
+              endedAt: END_AT.toISOString(),
+            },
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+
+        // And the end did not un-drop it: the outcome lives on the session's
+        // own row, the task stays closed.
+        expect(world.tasks[0]?.status).toBe("DROPPED");
+      });
+
+      it("F2: a delete after a switch leaves the segment chain alone, so the end cannot split it", async () => {
+        const { app, cookie } = await signedInApp();
+        armWorld({
+          tasks: [
+            taskRow(),
+            taskRow({ id: TASK_B_ID, title: "Dice shallots" }),
+          ],
+          session: {
+            id: SESSION_ID,
+            plannedMin: 50,
+            startedAt: STARTED_AT,
+            endedAt: null,
+          },
+          sessionTasks: [
+            {
+              sessionId: SESSION_ID,
+              taskId: TASK_ID,
+              outcome: null,
+              note: null,
+            },
+            {
+              sessionId: SESSION_ID,
+              taskId: TASK_B_ID,
+              outcome: null,
+              note: null,
+            },
+          ],
+          // Worked on the first task, then switched to the second.
+          segments: [
+            segmentRow("segment-1", TASK_ID, STARTED_AT, SWITCHED_AT),
+            segmentRow("segment-2", TASK_B_ID, SWITCHED_AT, null),
+          ],
+        });
+        const before = sessionTables();
+
+        const response = await request(app)
+          .delete(`/api/tasks/${TASK_ID}`)
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(200);
+        expect(response.body.task.status).toBe("DROPPED");
+        // The only statements that reached a session table were the two
+        // probes' reads — the tasks double has no write on either — and no
+        // task delete ran to cascade into them.
+        expect(db.txDeleteMany).not.toHaveBeenCalled();
+        expect(sessionTables()).toEqual(before);
+
+        // With both segments still there, the end closes the open one and
+        // keeps the measured one. Had the first been cascaded away, the lone
+        // remaining segment would have been replaced by an even split — which
+        // this client refuses to run.
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(END_AT);
+          const ended = await endSession(
+            USER_ID,
+            SESSION_ID,
+            {
+              tasks: [
+                { taskId: TASK_ID, outcome: "PARTIAL" },
+                { taskId: TASK_B_ID, outcome: "DONE" },
+              ],
+            },
+            sessionClient(),
+          );
+
+          expect(ended.segments).toEqual([
+            {
+              id: "segment-1",
+              taskId: TASK_ID,
+              startedAt: STARTED_AT.toISOString(),
+              endedAt: SWITCHED_AT.toISOString(),
+            },
+            {
+              id: "segment-2",
+              taskId: TASK_B_ID,
+              startedAt: SWITCHED_AT.toISOString(),
+              endedAt: END_AT.toISOString(),
+            },
+          ]);
+        } finally {
+          vi.useRealTimers();
+        }
+
+        // `PARTIAL` did not move the dropped task to `IN_PROGRESS`; the open
+        // one took its outcome as usual.
+        expect(world.tasks.map((row) => row.status)).toEqual([
+          "DROPPED",
+          "DONE",
+        ]);
+      });
+
+      it("F3: a task with history from an ended session converts, and that history is untouched", async () => {
+        const { app, cookie } = await signedInApp();
+        armWorld({
+          tasks: [taskRow({ status: "DONE" })],
+          session: {
+            id: SESSION_ID,
+            plannedMin: 50,
+            startedAt: STARTED_AT,
+            endedAt: ENDED_AT,
+          },
+          sessionTasks: [
+            {
+              sessionId: SESSION_ID,
+              taskId: TASK_ID,
+              outcome: "DONE",
+              note: "Knives sharpened",
+            },
+          ],
+          segments: [segmentRow("segment-1", TASK_ID, STARTED_AT, ENDED_AT)],
+        });
+        const before = sessionTables();
+
+        const response = await request(app)
+          .delete(`/api/tasks/${TASK_ID}`)
+          .set("Cookie", cookie);
+
+        expect(response.status).toBe(200);
+        expect(response.body).toEqual({ task: taskDto({ status: "DROPPED" }) });
+        expect(db.txDeleteMany).not.toHaveBeenCalled();
+        // The rows a past day's summary reads its time and outcomes from are
+        // exactly as they were.
+        expect(sessionTables()).toEqual(before);
+        expect(world.tasks).toHaveLength(1);
+      });
     });
   });
 
@@ -974,7 +1690,17 @@ describe("the tasks router", () => {
       db.txUpdateMany.mockImplementation((args: ScopedWhere) =>
         Promise.resolve({ count: matches(args).length }),
       );
-      db.deleteMany.mockImplementation((args: ScopedWhere) =>
+      // The delete's lock is where the pair is matched now: a row comes back
+      // only for the user it belongs to.
+      db.txQueryRaw.mockImplementation(
+        (_strings: TemplateStringsArray, id: string, userId: string) =>
+          Promise.resolve(
+            matches({ where: { id, userId } }).map((entry) => ({
+              id: entry.row.id,
+            })),
+          ),
+      );
+      db.txDeleteMany.mockImplementation((args: ScopedWhere) =>
         Promise.resolve({ count: matches(args).length }),
       );
     });
@@ -1021,9 +1747,16 @@ describe("the tasks router", () => {
 
       expect(response.status).toBe(404);
       expect(response.body).toEqual({ error: "Not Found" });
-      expect(db.deleteMany).toHaveBeenCalledWith({
-        where: { id: OTHER_TASK_ID, userId: USER_ID },
-      });
+      // The session's user id is the one bound into the lock — the id in the
+      // path cannot widen the scope — and the refusal stops there: no history
+      // read, no write, so the body is the missing-id one exactly.
+      expect(db.txQueryRaw.mock.calls.at(-1)?.slice(1)).toEqual([
+        OTHER_TASK_ID,
+        USER_ID,
+      ]);
+      expect(txCalls.map((call) => call.method)).toEqual(["$queryRaw"]);
+      expect(db.txDeleteMany).not.toHaveBeenCalled();
+      expect(db.txUpdateMany).not.toHaveBeenCalled();
     });
   });
 

@@ -4,6 +4,7 @@ import type {
   BulkCreateTasksInput,
   BulkCreateTasksResponse,
   CreateTaskInput,
+  DeleteTaskConvertedResponse,
   Task,
   TaskStatus,
   UpdateTaskInput,
@@ -73,7 +74,18 @@ export function updateTask(id: string, input: UpdateTaskInput): Promise<Task> {
   });
 }
 
-/** `DELETE /api/tasks/:id` — `204`, nothing comes back. Same `404` shape as `updateTask`. */
-export function deleteTask(id: string): Promise<void> {
-  return apiFetch<void>(`/tasks/${id}`, { method: "DELETE" });
+/**
+ * `DELETE /api/tasks/:id` — two successes. `204` with nothing back is a hard
+ * delete, resolved here as `null`. `200` means the task has focus-session
+ * history and was moved to `DROPPED` instead of deleted; the envelope is
+ * unwrapped and the stored task resolved. Same `404` shape as `updateTask`.
+ */
+export async function deleteTask(id: string): Promise<Task | null> {
+  // `apiFetch` resolves `undefined` for the 204.
+  const body = await apiFetch<DeleteTaskConvertedResponse | undefined>(
+    `/tasks/${id}`,
+    { method: "DELETE" },
+  );
+
+  return body === undefined ? null : body.task;
 }
