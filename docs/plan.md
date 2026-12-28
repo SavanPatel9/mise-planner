@@ -1023,7 +1023,10 @@ Fixes F1–F14 from the final audit. Policy decisions baked in below were
 recommended by the audit master agent; Savan vetoes at the gate. Sequential
 T1→T4; T3 and T4's web half could later run parallel to API work if split.
 
-- [ ] **M8-T1 — History-safe task deletion [review: line-by-line] [dispatch: paste]**
+- [x] **M8-T1 — History-safe task deletion [review: line-by-line] [dispatch: paste]** — done 2026-12-28, merged to main as `022f528` (fast-forward; Savan approved the merge after review). Gate on main: typecheck and lint clean; API 1008 and web 393 tests green (one unrelated test per suite timed out under load in the full run and passed when re-run alone). Live-checked against the dev database through a signed-in browser: unworked delete 204; delete of a running session's only task 200 `DROPPED`, session then ended 200; task stays `DROPPED` after `DONE` and `PARTIAL` ends; summary unchanged across a delete.
+  - approved deviations: (1) `sessions.ts` — `endSession`'s two tail status writes are gated on the open-status set so an outcome cannot un-drop a task; this also means a task marked `DONE` mid-session stays `DONE` when reported `PARTIAL`. (2) The row lock is `SELECT … FOR UPDATE` via `$queryRaw`, the API's only raw SQL. (3) Response contract: 204 = hard-deleted, 200 `{ task }` (`DeleteTaskConvertedResponse`) = converted. (4) `packages/shared/src/index.ts` re-export. (5) The converted-delete notice mounts with its text rather than in an always-present status region (collides with the app shell's) — revisit in the B2 design pass.
+  - known consequences: a dropped task with history can never be removed; `counts.deferred` is a live count, so dropping an open deferred task lowers it on every day's summary; a planned-but-never-worked task still hard-deletes and its `PlanBlock` rows cascade.
+  - handoffs: M8-T3 — `DROPPED` now has two sources (PATCH and converted delete), so a `PlanBlock` can point at a task dropped while planned or mid-session; treat it as closed alongside `DONE`. Task status after an end is no longer derivable from the outcome alone.
   - fixes: F1 (critical), F2, F3
   - depends-on: —
   - files: `apps/api/src/services/tasks.ts`, `apps/api/src/routes/tasks.ts`, `apps/api/src/routes/tasks.test.ts`, `packages/shared/src/task.ts`, `apps/web/src/pages/Tasks.tsx` (delete affordance copy)
