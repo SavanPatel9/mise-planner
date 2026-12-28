@@ -903,7 +903,26 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
   - accept:
     - Shows planned vs actual per task with totals, completed/deferred counts, and the day's notes; a date picker loads prior days.
 
-- [ ] **M7-T3 — MVP end-to-end verification, docs pass, and type-aware lint**
+- [x] **M7-T3 — MVP end-to-end verification, docs pass, and type-aware lint** — done 2026-12-28 (on branch `m7-t3`, awaiting human review + merge; 998 api + 391 web tests green, typecheck/lint/format clean). Verification is two parts, and only the first covers the authed loop:
+  - **Operator live-use attestation (Savan, supplied 2026-12-28):** ran Mise as his daily driver in production for multiple days in 2026-12 (after M7-T2, 2026-12-14; exact days not recorded) — sign-in, morning dumps parsed by Claude, plan-my-day against his real Google Calendar, multi-task Pomodoro sessions with switching/extend/notes, overnight rollover with deferral badges, end-of-day summaries. No functional defects; five enhancements recorded in the Post-MVP backlog below.
+  - **Agent API-level evidence** against `https://mise-planner-dusky.vercel.app`, 2026-12-28T14:10Z. The agent has no browser/OAuth session, so it did **not** exercise any authed flow — the attestation above is the only evidence for those. Actual `curl -s -w " [%{http_code}]"` output:
+
+    ```
+    GET  /api/health      {"status":"ok","uptime":0.918722335} [200]
+    GET  /api/me          {"error":"Unauthorized"} [401]
+    GET  /api/tasks       {"error":"Unauthorized"} [401]
+    GET  /api/sessions    {"error":"Unauthorized"} [401]
+    POST /api/dump/parse  {"error":"Unauthorized"} [401]
+    GET  /api/plan/today  {"error":"Unauthorized"} [401]
+    GET  /api/summary     {"error":"Unauthorized"} [401]
+    GET  /api/settings    {"error":"Unauthorized"} [401]
+    GET  /                HTTP/2 200, content-type: text/html; charset=utf-8, <title>Mise</title>
+    ```
+
+    The web root references `/assets/index-BIyPBWt8.js` and `/assets/index-D9yQz2vh.css` — the same hashes a local `npm run build` of this tree produces.
+
+  - **Docs:** six MVP boxes ticked in `docs/spec.md`; spec trued up for `User.timezone`/`timezoneSource`/`TimezoneSource`, `lastRolloverOn`, the landed `DailyPlan` migration, and the `user_sessions` table being migration-created. `.env.example` audited against every var the code reads (`requireEnv`, `process.env`, Prisma `env()`, Vite `loadEnv`) — exact match, no edit; `NODE_ENV`/`VERCEL_ENV` are platform-set and stay out. Every `CLAUDE.md` command re-run (dev smoke: `/api/health` 200 direct and through the Vite proxy; `migrate:*` and `vercel` resolved via `--help`/`--version` only — no migration or deploy was executed); one addition: the Prisma CLI reads `apps/db/.env`.
+  - **Type-aware lint:** `recommendedTypeChecked` via `projectService`; `apps/db/prisma.config.ts` rides the default project (`tsconfig.base.json`), `eslint.config.mjs` stays on untyped JS rules. 299 findings: 284 in test files turned off by a `**/*.test.{ts,tsx}` override (five `no-unsafe-*` rules, `require-await`, `no-base-to-string`, `only-throw-error`, `unbound-method` — each justified in the config); 5 `no-unnecessary-type-assertion` in tests fixed; 2 `no-unsafe-assignment` in `apps/api/src/routes/auth.ts` fixed by casting `passport.authenticate()`'s `any` return (**auth file — line-by-line review**); 8 in `prisma.config.ts` were unresolved types under the built-in default project, cleared by `defaultProject`.
   - depends-on: M7-T2
   - files: `CLAUDE.md`, `docs/spec.md`, `.env.example`, `eslint.config.mjs`, `tsconfig.json` (or a root-level config tsconfig)
   - scope folded in from M1-T9 (Savan's call, 2026-12-04): enable type-aware

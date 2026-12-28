@@ -59,10 +59,12 @@ export function createAuthRouter(): Router {
   // `GOOGLE_AUTH_PARAMS`. The CSRF `state` and the PKCE verifier need no
   // option here — the strategy is built with `state: true`, so passport-oauth2
   // mints and stores both in the session on this leg automatically.
-  const startSignIn: RequestHandler = passport.authenticate(
+  // `passport.authenticate` is typed as returning `any`; the cast pins it to
+  // the handler it actually is.
+  const startSignIn = passport.authenticate(
     "google",
     GOOGLE_AUTH_PARAMS,
-  );
+  ) as RequestHandler;
   router.get("/auth/google", startSignIn);
 
   // A custom callback rather than `successRedirect`/`failureRedirect`: the
@@ -71,7 +73,7 @@ export function createAuthRouter(): Router {
   // the user in is now this function's job — Passport does not do it for you
   // when a callback is supplied.
   router.get("/auth/google/callback", (req, res, next) => {
-    const complete: RequestHandler = passport.authenticate(
+    const complete = passport.authenticate(
       "google",
       (
         err: unknown,
@@ -131,7 +133,7 @@ export function createAuthRouter(): Router {
           res.redirect(webAppUrl());
         });
       },
-    );
+    ) as RequestHandler;
 
     complete(req, res, next);
   });

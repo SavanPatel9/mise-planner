@@ -35,7 +35,8 @@ Run from the repo root unless noted.
 - Typecheck: `npm run typecheck`
 - Build: `npm run build`
 - Migrate: `npm run migrate:dev -w @mise/db` (deploy:
-  `npm run migrate:deploy -w @mise/db`)
+  `npm run migrate:deploy -w @mise/db`) — the Prisma CLI reads
+  `apps/db/.env`, not the root `.env` the API and Vite load
 - Deploy: `npx vercel deploy` for a preview; production promotes via Vercel.
   Previews skip migrations; production builds run `migrate deploy` last.
 

@@ -210,7 +210,7 @@ function total(label: string): string {
 const liveRegion = () => screen.getByRole("status");
 const liveRegionCount = () => screen.queryAllByRole("status").length;
 
-const dayInput = () => screen.getByLabelText("Day") as HTMLInputElement;
+const dayInput = () => screen.getByLabelText<HTMLInputElement>("Day");
 const previousDay = () => screen.getByRole("button", { name: "Previous day" });
 const nextDay = () => screen.getByRole("button", { name: "Next day" });
 

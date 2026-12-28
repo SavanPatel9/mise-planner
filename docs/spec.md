@@ -32,21 +32,21 @@ makes estimate correction and personalization possible later.
 
 **Rollover:** on the first API hit of a new day (lazy — no cron), unfinished
 tasks roll forward and `deferCount` increments. Days the app isn't opened don't
-count as deferrals. Implementation note: this needs a `User.lastRolloverOn
-DateTime? @db.Date` column (not in the base schema below); it lands via its own
-migration in the rollover task (plan.md M3-T3).
+count as deferrals. "Day" is the user's local day in `User.timezone` (an IANA
+zone, `UTC` until set); `User.lastRolloverOn` records the local day the rollover
+last ran for.
 
 **Multi-task session fallback:** if the user never switches tasks, split time
 evenly across the session's tasks, or prompt for a rough split at the end.
 
 ## MVP scope
 
-- [ ] Auth: Google sign-in, email allowlist, Postgres-backed cookie sessions
-- [ ] Tasks CRUD, with lazy rollover incrementing `deferCount`
-- [ ] Multi-task Pomodoro: sessions, segments, outcomes, "where I left off" notes
-- [ ] Brain-dump → Claude structured output → editable task list → save
-- [ ] Google Calendar read + "plan my day" time-blocking
-- [ ] End-of-day summary (planned vs. actual)
+- [x] Auth: Google sign-in, email allowlist, Postgres-backed cookie sessions
+- [x] Tasks CRUD, with lazy rollover incrementing `deferCount`
+- [x] Multi-task Pomodoro: sessions, segments, outcomes, "where I left off" notes
+- [x] Brain-dump → Claude structured output → editable task list → save
+- [x] Google Calendar read + "plan my day" time-blocking
+- [x] End-of-day summary (planned vs. actual)
 
 ## v2 scope (milestone level only)
 
@@ -75,26 +75,38 @@ valuable tables — estimate correction and best-hours analysis come from them.
 
 Deltas from the original export (established as project conventions):
 
-- `DailyPlan` + `PlanBlock` designed upfront (the export deferred them);
-  migration still lands with the planning milestone.
+- `DailyPlan` + `PlanBlock` designed upfront (the export deferred them); the
+  migration landed with the planning milestone (`add_daily_plan`).
+- `User.lastRolloverOn` (`add_user_last_rollover_on`) backs the lazy rollover.
+- `User.timezone` + `User.timezoneSource` and the `TimezoneSource` enum
+  (`add_user_timezone`) set the day boundary. Browser detection may refresh a
+  `DETECTED` zone on sign-in; an `EXPLICIT` one chosen in settings is never
+  overwritten.
 - Every model has `createdAt` + `updatedAt`.
 - Every FK scalar has an index (via `@@index` or a leading position in a
   `@@unique`); `onDelete` is explicit on every relation.
-- The `express-session` store table (`connect-pg-simple`) lives **outside**
-  Prisma — created by that library, never modeled in the schema.
+- The `express-session` store table (`user_sessions`, used by
+  `connect-pg-simple`) lives **outside** the Prisma schema — created by the
+  `create_user_sessions` migration, never modeled, and declared external in
+  `apps/db/prisma.config.ts` so migrate doesn't read it as drift.
 
 ```prisma
 model User {
-  id           String        @id @default(cuid())
-  email        String        @unique
-  name         String?
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
-  tasks        Task[]
-  sessions     Session[]
-  integrations Integration[]
-  dailyPlans   DailyPlan[]
+  id             String         @id @default(cuid())
+  email          String         @unique
+  name           String?
+  timezone       String         @default("UTC") // IANA zone; the rollover day boundary
+  timezoneSource TimezoneSource @default(DETECTED)
+  lastRolloverOn DateTime?      @db.Date // local day the lazy rollover last ran for
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  tasks          Task[]
+  sessions       Session[]
+  integrations   Integration[]
+  dailyPlans     DailyPlan[]
 }
+
+enum TimezoneSource { DETECTED EXPLICIT }
 
 model Task {
   id           String           @id @default(cuid())

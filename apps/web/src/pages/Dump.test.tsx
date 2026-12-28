@@ -113,7 +113,7 @@ const prioritySelect = (n: number) =>
   screen.getByRole("combobox", { name: `Priority, task ${String(n)}` });
 /** `datetime-local` has no ARIA role, so this one is found by its label. */
 const dueInput = (n: number) =>
-  screen.getByLabelText(`Due, task ${String(n)}`) as HTMLInputElement;
+  screen.getByLabelText<HTMLInputElement>(`Due, task ${String(n)}`);
 const removeButton = (n: number) =>
   screen.getByRole("button", { name: `Remove task ${String(n)}` });
 

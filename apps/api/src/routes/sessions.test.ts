@@ -405,7 +405,7 @@ type TxDouble = SessionTransactionClient & {
  */
 function runInTransaction<T>(run: (tx: TxDouble) => Promise<T>): Promise<T> {
   const record = (method: TxMethod, args: object): void => {
-    txCalls.push({ method, tx, args: args as TxArgs });
+    txCalls.push({ method, tx, args });
   };
 
   const tx: TxDouble = {
@@ -1080,7 +1080,7 @@ function armActiveRead(options: {
           // running task.
           .map((entry) => ({
             taskId: entry.taskId,
-            outcome: "PARTIAL" as TaskOutcome,
+            outcome: "PARTIAL",
             note: entry.note,
             task: taskRowOf(entry.taskId),
           })),

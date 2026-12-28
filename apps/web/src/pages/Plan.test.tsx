@@ -231,7 +231,7 @@ function card(title: string): ReturnType<typeof within> {
 }
 
 const timeInput = (label: string) =>
-  screen.getByLabelText(label) as HTMLInputElement;
+  screen.getByLabelText<HTMLInputElement>(label);
 
 /**
  * The blocks in DOM order, named by their save buttons — DOM order is the order
