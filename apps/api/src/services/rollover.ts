@@ -6,8 +6,18 @@
 //
 // Every statement carries the user: the zone read and the claim are keyed by
 // `id`, the task update by `userId`, same rule as `services/tasks.ts`.
+//
+// The claim is also where an abandoned session is closed, so it cannot stay
+// open into the new day. How a session is closed is `services/sessions.ts`'s
+// to know; this module only decides when, and where the day begins.
 import { prisma } from "@mise/db";
 import type { TaskStatus } from "@mise/shared";
+
+import { isResolvableTimeZone, zonedTimeToUtc } from "../timezone.js";
+import {
+  closeStaleSessions,
+  type StaleSessionTransactionClient,
+} from "./sessions.js";
 
 /**
  * The statuses a rollover defers — the unfinished ones. `DONE` and `DROPPED`
@@ -53,6 +63,27 @@ function formatDay(now: Date, timeZone: string): string {
   }
 }
 
+/**
+ * The UTC *instant* at which the local day `day` labels begins — local
+ * midnight in `timeZone` — as opposed to `localDay`'s return value, which is
+ * the UTC midnight standing for the calendar date and is hours away from that
+ * instant in any zone but UTC. Built the way `dayWindow` in
+ * `services/summary.ts` builds `window.start`, so the rollover and the summary
+ * agree on where a day begins.
+ *
+ * The zone goes through the predicate rather than `resolvableZoneOrDefault`:
+ * the fallback is the same, but that function logs it, and `formatDay` above
+ * has already written this module's one line about an unusable zone.
+ */
+function localDayStart(day: Date, timeZone: string): Date {
+  return zonedTimeToUtc(
+    day,
+    0,
+    0,
+    isResolvableTimeZone(timeZone) ? timeZone : DEFAULT_TIME_ZONE,
+  );
+}
+
 function dayFormat(timeZone: string): Intl.DateTimeFormat {
   // en-CA formats as YYYY-MM-DD, which is the shape `localDay` parses.
   return new Intl.DateTimeFormat("en-CA", {
@@ -82,11 +113,13 @@ interface DeferTasksArgs {
 }
 
 /**
- * The three statements the rollover issues, all inside its transaction.
- * Narrowed as in `services/tasks.ts` so a test can inject a double — an
- * interactive transaction double is just `$transaction: (run) => run(txDouble)`.
+ * The statements the rollover issues, all inside its transaction: its own
+ * three, plus the four the stale-session close brings with it (see
+ * `StaleSessionTransactionClient`). Narrowed as in `services/tasks.ts` so a
+ * test can inject a double — an interactive transaction double is just
+ * `$transaction: (run) => run(txDouble)`.
  */
-export interface RolloverTransactionClient {
+export interface RolloverTransactionClient extends StaleSessionTransactionClient {
   user: {
     findUnique: (
       args: FindTimeZoneArgs,
@@ -123,6 +156,11 @@ export interface RolloverClient {
  * The increment is a fixed 1 regardless of how many days elapsed: `deferCount`
  * answers "how many days did I push this?", and days the app was never opened
  * were never a day I pushed it.
+ *
+ * The same winning request closes any session abandoned before the day began
+ * (`closeStaleSessions`), after the increment and inside the same transaction.
+ * A throw from it therefore takes the claim and the increment back with it,
+ * and the next request retries all three.
  */
 export async function rolloverIfNeeded(
   userId: string,
@@ -157,5 +195,12 @@ export async function rolloverIfNeeded(
       where: { userId, status: { in: UNFINISHED_STATUSES } },
       data: { deferCount: { increment: 1 } },
     });
+
+    await closeStaleSessions(
+      tx,
+      userId,
+      localDayStart(today, user.timezone),
+      now,
+    );
   });
 }

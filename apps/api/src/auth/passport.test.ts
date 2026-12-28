@@ -888,4 +888,154 @@ describe("configurePassport", () => {
       expect((err as Error).message).toBe("session lookup failed");
     });
   });
+
+  // F4: the allowlist used to be consulted at sign-in only, so a cookie issued
+  // before an address was removed kept working for its full 30 days.
+  describe("the allowlist re-check on every session restore", () => {
+    const STORED_USER = { id: USER_ID, email: EMAIL, name: NAME };
+
+    function restore(
+      deserialize: (id: unknown, done: Done) => void,
+    ): Promise<DoneArgs> {
+      return awaitDone((done) => {
+        deserialize(USER_ID, done);
+      }, "deserializeUser");
+    }
+
+    function spyOnConsole() {
+      return [
+        vi.spyOn(console, "log").mockImplementation(() => {}),
+        vi.spyOn(console, "info").mockImplementation(() => {}),
+        vi.spyOn(console, "warn").mockImplementation(() => {}),
+        vi.spyOn(console, "error").mockImplementation(() => {}),
+        vi.spyOn(console, "debug").mockImplementation(() => {}),
+      ];
+    }
+
+    it("restores a user whose address is still on the list", async () => {
+      const { deserialize } = await loadConfigured();
+
+      const { err, user } = await restore(deserialize);
+
+      expect(err).toBeNull();
+      expect(user).toEqual(STORED_USER);
+    });
+
+    it("refuses a user whose address was removed after sign-in", async () => {
+      const { deserialize } = await loadConfigured();
+      // Signed in while listed; the list has since been rewritten without it.
+      vi.stubEnv("ALLOWED_EMAILS", STRANGER_EMAIL);
+
+      const { err, user, argc } = await restore(deserialize);
+
+      // Exactly the answer a deleted user row gets: not an error, so the
+      // request continues unauthenticated and the gate answers its usual 401.
+      expect(err).toBeNull();
+      expect(user).toBe(false);
+      expect(argc).toBe(2);
+      // The row was still read by id — the refusal is about the address in it.
+      expect(db.findUnique).toHaveBeenCalledTimes(1);
+      expect(firstCallArg(db.findUnique).where).toEqual({ id: USER_ID });
+    });
+
+    it.each([
+      ["empty", ""],
+      ["all blank", "   \t "],
+      ["only separators", " , ,, "],
+      ["unset", undefined],
+    ])("refuses everyone when the list is %s", async (_label, value) => {
+      const { deserialize } = await loadConfigured();
+      vi.stubEnv("ALLOWED_EMAILS", value);
+
+      const { err, user } = await restore(deserialize);
+
+      // Fail closed, per request: a misconfigured deploy signs the owner out
+      // rather than leaving every existing cookie working.
+      expect(err).toBeNull();
+      expect(user).toBe(false);
+    });
+
+    it.each([
+      ["the list entry is padded and mixed case", EMAIL, RAW_EMAIL],
+      ["the stored address is padded and mixed case", RAW_EMAIL, EMAIL],
+      [
+        "the entry sits among others",
+        EMAIL,
+        `${STRANGER_EMAIL}, ${RAW_EMAIL} ,`,
+      ],
+    ])("still allows when %s", async (_label, stored, list) => {
+      const { deserialize } = await loadConfigured();
+      db.findUnique.mockResolvedValue({ ...STORED_USER, email: stored });
+      vi.stubEnv("ALLOWED_EMAILS", list);
+
+      const { err, user } = await restore(deserialize);
+
+      // `isAllowed` normalizes both sides, and this path goes through it
+      // rather than comparing strings itself.
+      expect(err).toBeNull();
+      expect(user).toEqual({ ...STORED_USER, email: stored });
+    });
+
+    it("reads the list on each restore, not once", async () => {
+      const { deserialize } = await loadConfigured();
+
+      expect((await restore(deserialize)).user).toEqual(STORED_USER);
+
+      vi.stubEnv("ALLOWED_EMAILS", STRANGER_EMAIL);
+      expect((await restore(deserialize)).user).toBe(false);
+
+      // Same deserializer, same process: nothing was cached at registration.
+      vi.stubEnv("ALLOWED_EMAILS", EMAIL);
+      expect((await restore(deserialize)).user).toEqual(STORED_USER);
+    });
+
+    it("logs nothing at all when it refuses", async () => {
+      const spies = spyOnConsole();
+      const { deserialize } = await loadConfigured();
+      vi.stubEnv("ALLOWED_EMAILS", STRANGER_EMAIL);
+
+      await restore(deserialize);
+      vi.stubEnv("ALLOWED_EMAILS", "");
+      await restore(deserialize);
+
+      // No line is the only line that cannot name the address, the list or
+      // the user.
+      const written = spies
+        .flatMap((spy) => spy.mock.calls.flat())
+        .map((entry) =>
+          typeof entry === "string" ? entry : JSON.stringify(entry),
+        )
+        .join(" ");
+      expect(mentions(written, EMAIL)).toBe(false);
+      expect(mentions(written, STRANGER_EMAIL)).toBe(false);
+      expect(mentions(written, USER_ID)).toBe(false);
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    });
+
+    it("still reports a failing lookup as an error, whatever the list says", async () => {
+      const { deserialize } = await loadConfigured();
+      const failure = new Error("findUnique failed");
+      db.findUnique.mockRejectedValue(failure);
+      vi.stubEnv("ALLOWED_EMAILS", "");
+
+      const { err, user } = await restore(deserialize);
+
+      // A database fault is not a revocation: it surfaces as it always did
+      // instead of being folded into a quiet 401.
+      expect(err).toBe(failure);
+      expect(user).toBeFalsy();
+    });
+
+    it("still clears the session of a user row that is gone", async () => {
+      const { deserialize } = await loadConfigured();
+      db.findUnique.mockResolvedValue(null);
+
+      const { err, user } = await restore(deserialize);
+
+      expect(err).toBeNull();
+      expect(user).toBe(false);
+    });
+  });
 });

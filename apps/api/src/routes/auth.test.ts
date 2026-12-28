@@ -362,6 +362,9 @@ async function completeSignIn(
 describe("auth routes", () => {
   beforeEach(() => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
+    // `deserializeUser` re-checks the allowlist on every request, so the
+    // signed-in fixture has to be on it or every gated route answers 401.
+    vi.stubEnv("ALLOWED_EMAILS", EMAIL);
     vi.stubEnv("GOOGLE_CLIENT_ID", "fake-client-id");
     vi.stubEnv("GOOGLE_CLIENT_SECRET", CLIENT_SECRET);
     vi.stubEnv("GOOGLE_CALLBACK_URL", CALLBACK_URL);
@@ -1164,6 +1167,155 @@ describe("auth routes", () => {
       expect(written).not.toContain("not_allowed");
       // None of the above is a fault, so nothing should be logged at all.
       expect(spies.error).not.toHaveBeenCalled();
+      expect(written).toBe("");
+    });
+  });
+
+  // F4, end to end: the real session middleware, the real Passport session
+  // strategy and the real gate, with only the store and the database doubled.
+  describe("a live session whose address leaves the allowlist", () => {
+    /** Not a route: below the gate it is a 404, and refused by it a 401. */
+    const GATED_PATH = "/api/gated-probe";
+    const SOMEONE_ELSE = "someone-else@example.com";
+
+    it("answers 401 on gated routes with the cookie that worked a moment ago", async () => {
+      const store = new session.MemoryStore();
+      const app = buildApp(store);
+      const signedIn = await completeSignIn(app);
+
+      const before = await request(app)
+        .get(GATED_PATH)
+        .set("Cookie", signedIn.cookie);
+      // Through the gate: the path-less 404, not a refusal.
+      expect(before.status).toBe(404);
+      const meBefore = await request(app)
+        .get("/api/me")
+        .set("Cookie", signedIn.cookie);
+      expect(meBefore.status).toBe(200);
+
+      vi.stubEnv("ALLOWED_EMAILS", SOMEONE_ELSE);
+
+      const gated = await request(app)
+        .get(GATED_PATH)
+        .set("Cookie", signedIn.cookie);
+      expect(gated.status).toBe(401);
+      expect(gated.body).toEqual({ error: "Unauthorized" });
+
+      const me = await request(app)
+        .get("/api/me")
+        .set("Cookie", signedIn.cookie);
+      expect(me.status).toBe(401);
+      expect(me.body).toEqual({ error: "Unauthorized" });
+    });
+
+    it("strips the login from the stored session, for good", async () => {
+      const store = new session.MemoryStore();
+      const app = buildApp(store);
+      const signedIn = await completeSignIn(app);
+      expect(authenticatedSids(store)).toEqual([signedIn.sid]);
+
+      vi.stubEnv("ALLOWED_EMAILS", SOMEONE_ELSE);
+      await request(app).get(GATED_PATH).set("Cookie", signedIn.cookie);
+
+      // The session is de-authenticated rather than destroyed: the row is
+      // still there, as an anonymous session, and carries no user.
+      expect(storedSids(store)).toEqual([signedIn.sid]);
+      expect(authenticatedSids(store)).toEqual([]);
+      expect(storeContents(store)).not.toContain(USER_ID);
+
+      // So putting the address back does not bring the old cookie back with
+      // it: there is no login left in the session to restore.
+      vi.stubEnv("ALLOWED_EMAILS", EMAIL);
+      const lookups = db.findUnique.mock.calls.length;
+
+      const gated = await request(app)
+        .get(GATED_PATH)
+        .set("Cookie", signedIn.cookie);
+      expect(gated.status).toBe(401);
+      expect(gated.body).toEqual({ error: "Unauthorized" });
+      const me = await request(app)
+        .get("/api/me")
+        .set("Cookie", signedIn.cookie);
+      expect(me.status).toBe(401);
+      // Not even a user lookup: the request arrived with no login at all.
+      expect(db.findUnique.mock.calls.length).toBe(lookups);
+    });
+
+    it.each([
+      ["empty", ""],
+      ["all blank", "  , "],
+      ["unset", undefined],
+    ])("refuses the owner too when the list is %s", async (_label, value) => {
+      const store = new session.MemoryStore();
+      const app = buildApp(store);
+      const signedIn = await completeSignIn(app);
+
+      vi.stubEnv("ALLOWED_EMAILS", value);
+
+      const gated = await request(app)
+        .get(GATED_PATH)
+        .set("Cookie", signedIn.cookie);
+      expect(gated.status).toBe(401);
+      expect(gated.body).toEqual({ error: "Unauthorized" });
+      expect(authenticatedSids(store)).toEqual([]);
+    });
+
+    it("leaves health and the auth routes reachable", async () => {
+      const store = new session.MemoryStore();
+      const app = buildApp(store);
+      const signedIn = await completeSignIn(app);
+
+      vi.stubEnv("ALLOWED_EMAILS", SOMEONE_ELSE);
+
+      // Twice over: on the request that discovers the revocation, and again
+      // once the login has been stripped from the session.
+      for (const pass of ["first", "second"]) {
+        const health = await request(app)
+          .get("/api/health")
+          .set("Cookie", signedIn.cookie);
+        expect(health.status, `health, ${pass} pass`).toBe(200);
+
+        // `/api/me` answers its own 401, the "not signed in" the web app
+        // routes to the sign-in screen on.
+        const me = await request(app)
+          .get("/api/me")
+          .set("Cookie", signedIn.cookie);
+        expect(me.status, `me, ${pass} pass`).toBe(401);
+
+        // And sign-in can be started again from that screen.
+        useRealStrategy();
+        const start = await request(app)
+          .get("/api/auth/google")
+          .set("Cookie", signedIn.cookie);
+        expect(start.status, `sign-in start, ${pass} pass`).toBe(302);
+        expect(start.headers.location).toContain("accounts.google.com");
+      }
+
+      const logout = await request(app)
+        .post("/api/auth/logout")
+        .set("Cookie", signedIn.cookie);
+      expect(logout.status).toBe(204);
+      expectClearsSessionCookie(logout);
+      expect(storedSids(store)).toEqual([]);
+    });
+
+    it("writes nothing to the console while refusing", async () => {
+      const store = new session.MemoryStore();
+      const app = buildApp(store);
+      const signedIn = await completeSignIn(app);
+
+      const spies = spyOnConsole();
+      vi.stubEnv("ALLOWED_EMAILS", SOMEONE_ELSE);
+
+      await request(app).get(GATED_PATH).set("Cookie", signedIn.cookie);
+      await request(app).get("/api/me").set("Cookie", signedIn.cookie);
+      vi.stubEnv("ALLOWED_EMAILS", "");
+      await request(app).get(GATED_PATH).set("Cookie", signedIn.cookie);
+
+      const written = consoleWrites(spies).join("\n");
+      expect(written).not.toContain(EMAIL);
+      expect(written).not.toContain(SOMEONE_ELSE);
+      expect(written).not.toContain(USER_ID);
       expect(written).toBe("");
     });
   });

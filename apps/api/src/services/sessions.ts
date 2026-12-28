@@ -795,6 +795,181 @@ export async function getActiveSession(
   });
 }
 
+/*
+ * The stale-session close — the one write to a session that no request asks
+ * for. `services/rollover.ts` calls it inside the transaction that claims a new
+ * local day; it lives here because this is the module that knows how a session
+ * is ended, and it carries its own narrowed client because that transaction is
+ * the rollover's, not one of this module's.
+ */
+
+const MINUTE_MS = 60_000;
+
+/**
+ * How long past its planned end a session is still presumed to be in use.
+ * Without it, a session that overran its plan across midnight would be closed
+ * by the first request after 00:00 — the user's own End request included,
+ * which would then be refused and lose the outcomes it carried. Four hours
+ * because nobody overruns a focus session by that much, and an abandoned one
+ * is still closed by the next morning's claim.
+ *
+ * It decides *whether* a session is closed, never *when* it is said to have
+ * ended: the closing instant is computed without it.
+ */
+const STALE_SESSION_GRACE_MIN = 240;
+
+/** The three columns the close decides from; nothing here reaches the wire. */
+type StaleSessionRow = { id: string; plannedMin: number; startedAt: Date };
+
+const STALE_SESSION_SELECT = {
+  id: true,
+  plannedMin: true,
+  startedAt: true,
+} satisfies Record<keyof StaleSessionRow, true>;
+
+/**
+ * This user's open sessions that began before the day being claimed. `findMany`
+ * and not the `findFirst` `getActiveSession` uses: one open session is the
+ * invariant, not a guarantee (see `startSession`), and every one that
+ * qualifies is closed.
+ */
+type FindStaleSessionsArgs = {
+  where: UserScope & { endedAt: null; startedAt: { lt: Date } };
+  select: typeof STALE_SESSION_SELECT;
+};
+
+/** The `endedAt` stamp, behind the same lost-race gate `endSession`'s is. */
+type StampStaleSessionArgs = {
+  where: SessionScope & { endedAt: null };
+  data: { endedAt: Date };
+};
+
+/**
+ * A session's open segments, for their starts alone. Issued twice per session:
+ * before the close, to floor the instant it closes at, and after it, as the
+ * same invariant probe `endSession` ends on.
+ */
+type FindOpenSegmentStartsArgs = {
+  where: SessionChildScope & { endedAt: null };
+  select: { startedAt: true };
+};
+
+/** `endSession`'s close, shape and all — see `CloseOpenSegmentsWhere`. */
+type CloseStaleSegmentsArgs = {
+  where: CloseOpenSegmentsWhere;
+  data: { endedAt: Date };
+};
+
+/** The four statements the stale-session close issues, and nothing else. */
+export interface StaleSessionTransactionClient {
+  session: {
+    findMany: (args: FindStaleSessionsArgs) => Promise<StaleSessionRow[]>;
+    updateMany: (args: StampStaleSessionArgs) => Promise<{ count: number }>;
+  };
+  sessionSegment: {
+    findMany: (
+      args: FindOpenSegmentStartsArgs,
+    ) => Promise<{ startedAt: Date }[]>;
+    updateMany: (args: CloseStaleSegmentsArgs) => Promise<{ count: number }>;
+  };
+}
+
+/**
+ * Closes this user's abandoned sessions, so one that was never ended cannot
+ * stay open into later days — where its open segment would be credited with
+ * every one of them, whole.
+ *
+ * `dayStart` is the *instant* of local midnight of the day being claimed, not
+ * the `@db.Date` label for it. A session is a candidate when it is still open
+ * and began before that instant.
+ *
+ * A candidate whose planned end, plus `STALE_SESSION_GRACE_MIN`, is still
+ * ahead of `now` is left alone: a focus session that legitimately runs across
+ * midnight — planned to, or overrunning its plan — must not be ended by the
+ * first request after it. If it is then abandoned, a later claim closes it.
+ *
+ * Every other candidate closes at its planned end or at `dayStart`, whichever
+ * came first — the last instant the session can be said to have been worked —
+ * floored at the start of its open segment, so that a switch made after the
+ * planned end cannot produce a segment that ends before it began.
+ *
+ * Only two things are written: `endedAt` on the open segment and on the
+ * session. Outcomes and notes stay null, task statuses are not touched, and no
+ * other segment is rewritten — in particular there is no even split, which is
+ * `endSession`'s reading of a session the user finished, not of one they
+ * walked away from.
+ *
+ * The statements are `endSession`'s, in `endSession`'s order and behind its
+ * gates: the stamp first, gated on `endedAt: null`, so a session the user ends
+ * at the same moment matches nothing and is skipped; then every open segment
+ * that began by the closing instant; then the probe that nothing is still
+ * open. A segment that survives the close — a switch that committed after the
+ * first read — throws, which rolls back the caller's transaction, day claim
+ * included, and the next request retries with the rows as they then stand. An
+ * ended session with a running clock is never committed.
+ */
+export async function closeStaleSessions(
+  tx: StaleSessionTransactionClient,
+  userId: string,
+  dayStart: Date,
+  now: Date,
+): Promise<void> {
+  const candidates = await tx.session.findMany({
+    where: { userId, endedAt: null, startedAt: { lt: dayStart } },
+    select: STALE_SESSION_SELECT,
+  });
+
+  for (const session of candidates) {
+    const plannedEnd =
+      session.startedAt.getTime() + session.plannedMin * MINUTE_MS;
+    if (plannedEnd + STALE_SESSION_GRACE_MIN * MINUTE_MS > now.getTime()) {
+      continue;
+    }
+
+    const sessionId = session.id;
+    const openSegments = await tx.sessionSegment.findMany({
+      where: { sessionId, endedAt: null, session: { userId } },
+      select: { startedAt: true },
+    });
+
+    // The latest start, should there be more than one open segment: none of
+    // them may come out negative.
+    const closeAt = new Date(
+      Math.max(
+        Math.min(plannedEnd, dayStart.getTime()),
+        ...openSegments.map((segment) => segment.startedAt.getTime()),
+      ),
+    );
+
+    const { count } = await tx.session.updateMany({
+      where: { id: sessionId, userId, endedAt: null },
+      data: { endedAt: closeAt },
+    });
+    if (count === 0) {
+      continue;
+    }
+
+    await tx.sessionSegment.updateMany({
+      where: {
+        sessionId,
+        endedAt: null,
+        startedAt: { lte: closeAt },
+        session: { userId },
+      },
+      data: { endedAt: closeAt },
+    });
+
+    const stillOpen = await tx.sessionSegment.findMany({
+      where: { sessionId, endedAt: null, session: { userId } },
+      select: { startedAt: true },
+    });
+    if (stillOpen.length > 0) {
+      // Names no session and no user: the rollover middleware logs this.
+      throw new Error("stale-session close left a segment open");
+    }
+  }
+}
+
 /**
  * Starts a session over the given tasks and opens its first segment on the first
  * of them. One transaction, so a request that is refused writes nothing at all.

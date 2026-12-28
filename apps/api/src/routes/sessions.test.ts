@@ -1180,6 +1180,9 @@ async function signedInApp(): Promise<{
 describe("the sessions router", () => {
   beforeEach(async () => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
+    // `deserializeUser` re-checks the allowlist on every request, so the
+    // signed-in fixture has to be on it or every gated route answers 401.
+    vi.stubEnv("ALLOWED_EMAILS", "chef@example.com");
     // `createApp` configures Passport, which requires the Google credentials
     // up front. Values are placeholders; nothing here calls Google.
     vi.stubEnv("GOOGLE_CLIENT_ID", "test-client-id");
