@@ -867,6 +867,33 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ---
 
+## Post-MVP backlog — findings from live use (Savan, 2026-12; not yet planned)
+
+Candidate work from multi-day daily-driver use, recorded at milestone/idea
+level only. Needs a planning round and Savan's approval before any breakdown.
+None are MVP defects — the full loop verified clean in live use.
+
+- **B1 — Active-task switch nudge (small, high value):** it's easy to forget
+  to switch the active task mid-session, which silently corrupts segment
+  accuracy — the data the whole product stands on. Candidates: in-timer
+  "still on X?" nudge after N minutes, more prominent switcher, keyboard
+  shortcut.
+- **B2 — UI expansion / design pass (milestone):** the MVP UI is deliberately
+  basic; a proper visual/UX pass across Dump, Plan, Focus, Tasks, Summary,
+  Settings.
+- **B3 — Interactive calendar day view (milestone, large):** calendar-style
+  view of the day; schedule multi-task sessions directly onto it; periodic
+  calendar re-sync (design decision needed: poll cadence vs Google push
+  channels vs refresh-on-view — keep Hobby-tier limits in mind).
+- **B4 — End-of-day summary prompt (medium):** reminder to do the evening
+  review (scheduling mechanism TBD: Vercel Schedules cron vs in-app evening
+  nudge) and/or an AI-generated narrative summary from the existing summary
+  data (one Claude call). Design decision at the gate.
+- **B5 — Morning default to Dump (small):** land on Dump in the morning if no
+  dump has happened today; always skippable; dumps remain possible any time.
+
+---
+
 ## v2 (milestone level only — no task breakdown yet)
 
 - **V2-M1 — Provider adapter layer:** common calendar/mail interfaces, multiple accounts per provider (`Integration` already models this), and cross-calendar event dedup.
