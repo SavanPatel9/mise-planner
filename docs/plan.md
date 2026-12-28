@@ -1017,6 +1017,95 @@ derived-clock discipline.
 
 ---
 
+## M8 — Hardening (final-audit findings; drafted 2026-12-28, awaiting Savan's task-list approval)
+
+Fixes F1–F14 from the final audit. Policy decisions baked in below were
+recommended by the audit master agent; Savan vetoes at the gate. Sequential
+T1→T4; T3 and T4's web half could later run parallel to API work if split.
+
+- [ ] **M8-T1 — History-safe task deletion [review: line-by-line] [dispatch: paste]**
+  - fixes: F1 (critical), F2, F3
+  - depends-on: —
+  - files: `apps/api/src/services/tasks.ts`, `apps/api/src/routes/tasks.ts`, `apps/api/src/routes/tasks.test.ts`, `packages/shared/src/task.ts`, `apps/web/src/pages/Tasks.tsx` (delete affordance copy)
+  - policy (approved 2026-12-28): a task with any session history
+    (`SessionTask` or `SessionSegment` rows) is never hard-deleted — DELETE
+    converts it to `status: DROPPED` and the response says which happened so
+    the UI can message it. Tasks with no history hard-delete as before. The
+    check and the delete/convert run in one transaction (no TOCTOU with a
+    concurrent session start). Schema stays unchanged — the DB cascade
+    remains but becomes unreachable through the API (single-writer; note it).
+  - accept:
+    - Deleting a task in a running session converts to DROPPED; the session
+      remains fully endable with that task in its outcome set (regression
+      test reproducing the F1 wedge must pass).
+    - Deleting a task with history from _ended_ sessions converts to DROPPED;
+      past-day summaries are byte-identical before/after (F3 regression).
+    - The F2 even-split scenario (switch then delete mid-session) can no
+      longer reduce the segment set; regression test asserts segments are
+      untouched by a delete attempt.
+    - A never-worked task still hard-deletes (204); converted deletes return
+      a distinguishable success shape; web shows appropriate copy.
+
+- [ ] **M8-T2 — Allowlist revocation and stale-session close [review: line-by-line] [dispatch: paste]**
+  - fixes: F4, F5
+  - depends-on: —
+  - files: `apps/api/src/auth/passport.ts`, `apps/api/src/services/rollover.ts` (or sibling), `apps/api/src/services/summary.ts`, tests
+  - policy (approved 2026-12-28): (a) `deserializeUser` re-checks
+    `isAllowed(email)` — a de-allowlisted user's live session fails closed
+    (401, session destroyed), with tests for allowed/removed/empty-list.
+    (b) During the daily rollover claim, any open session whose `startedAt`
+    is before the new local day gets auto-closed: open segment and session
+    end at `min(startedAt + plannedMin, day-start)`, outcomes left null —
+    stale sessions can no longer survive a rollover. (c) Defense in depth:
+    summary's open-segment clamp gains a lower bound (a segment contributes
+    only from `max(segment.startedAt, window.start)` — already true — and
+    an open segment contributes nothing to days after its session's
+    auto-close horizon; F5 regression test: the Mon-abandoned session
+    contributes 0 to Wed).
+  - accept: the three policy points above, each with tests; revocation path
+    never logs the email; rollover remains single-increment and
+    non-blocking on failure.
+
+- [ ] **M8-T3 — Plan→Focus handoff fixes (web + small API) [dispatch: paste]**
+  - fixes: F6, F7, F9
+  - depends-on: M8-T1 (task status semantics settled)
+  - files: `apps/api/src/services/planner.ts` (+shared `plan.ts`: block task status), `apps/web/src/pages/Plan.tsx`, `apps/web/src/pages/Focus.tsx`, `apps/web/src/App.tsx`, tests
+  - accept:
+    - `PlanBlockDto` carries the task's status; Plan renders blocks of
+      non-open tasks visually inert with no start button (F6 root), and
+      disambiguates a start 409 via the `/active` probe exactly as Focus
+      does (running session vs closed task get different copy).
+    - A session started from a Plan block shows each task's "where you left
+      off" note without a reload (start path re-reads `/active` or
+      equivalent; F7 regression test).
+    - Focus `switchTask`/`extendSession` 409s probe `/active`; a dead
+      session resolves to the ended-elsewhere flow instead of retry copy
+      on a running timer (F9).
+
+- [ ] **M8-T4 — Low-severity sweep [dispatch: paste]**
+  - fixes: F8, F10, F11, F12, F13, F14
+  - depends-on: M8-T2 (rollover changes land first)
+  - files: `apps/api/src/services/sessions.ts`, `apps/api/src/services/planner.ts`, `apps/api/src/app.ts`, `apps/api/src/auth/session.ts` or rollover, `apps/api/src/timezone.ts`, `apps/web/src/pages/Summary.tsx`, `apps/web/src/components/PlanTimeline.tsx`, tests
+  - accept:
+    - `switchTask` applies the same backward-clock floor as `endSession`
+      (F8; test with a stepped-back clock).
+    - Summary's default day and date-picker max derive from the stored
+      timezone, not the browser's (F10).
+    - `dayWindow` handles DST-nonexistent local midnight per a documented
+      rule (shift forward), with a Santiago-class test (F11).
+    - A timezone change east after today's rollover cannot re-increment
+      `deferCount` the same UTC day (F12; the west-skip case is documented
+      as accepted).
+    - PlanTimeline preserves a cross-midnight block on unchanged save, and
+      the block-day 400 carries `fields` so Plan shows the real message and
+      keeps input (F13).
+    - F14 trio: rollover mounts on the real router paths (no transaction on
+      404s); expired `user_sessions` rows are pruned opportunistically
+      (e.g. during the daily rollover claim); planner maps a concurrent
+      task-delete (P2003) to an operational error, not a 500.
+
+---
+
 ## v2 (milestone level only — no task breakdown yet)
 
 - **V2-M1 — Provider adapter layer:** common calendar/mail interfaces, multiple accounts per provider (`Integration` already models this), and cross-calendar event dedup.
