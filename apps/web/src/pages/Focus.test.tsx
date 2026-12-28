@@ -1040,7 +1040,7 @@ describe("Focus switch", () => {
       within(row(/^Write spec/)).queryByText(/where you left off/i),
     ).not.toBeInTheDocument();
     expect(row(/^Write spec/)).toHaveAccessibleName(
-      "Write spec, Working on this now",
+      "Write spec, Working on this now, key 1",
     );
   });
 
@@ -2161,5 +2161,785 @@ describe("Focus end", () => {
     expect(
       screen.getByRole("button", { name: "Finish session" }),
     ).toBeInTheDocument();
+  });
+});
+
+describe("Focus switch nudge", () => {
+  const TWO_TASKS = [
+    sessionTask({ taskId: "t1", title: "Write spec" }),
+    sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+  ];
+  const SECOND = 1000;
+
+  /** Moves the faked clock, and every interval on it, forward. */
+  const advance = (ms: number) => {
+    act(() => {
+      vi.advanceTimersByTime(ms);
+    });
+  };
+
+  /**
+   * A switch answered as the server would: a new segment on `taskId`, opened
+   * at whatever the faked clock reads when the request lands.
+   */
+  const switchedTo = (taskId: string) => () =>
+    Promise.resolve(
+      jsonResponse(200, {
+        ...session({ tasks: TWO_TASKS }),
+        openSegment: {
+          id: `seg-${taskId}-${String(Date.now())}`,
+          taskId,
+          startedAt: new Date(Date.now()).toISOString(),
+          endedAt: null,
+        },
+      }),
+    );
+
+  const question = () => screen.queryByText(/^Still on /);
+  const stillOn = () =>
+    screen.getByRole("button", { name: "Yes, still on it" });
+  const switchTo = (title: string) =>
+    screen.getByRole("button", { name: `Switch to ${title}` });
+  const listRow = (name: RegExp) => screen.getByRole("button", { name });
+  const timerCard = () =>
+    screen.getByRole("region", { name: "Running session" });
+
+  it("asks at fifteen minutes on one task, not a second before", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    advance(15 * MINUTE - SECOND);
+
+    expect(question()).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Yes, still on it" }),
+    ).not.toBeInTheDocument();
+
+    advance(SECOND);
+
+    // Inside the timer card, naming the task the clock is on.
+    const prompt = within(timerCard()).getByText("Still on “Write spec”?");
+    expect(prompt).toBeInTheDocument();
+    expect(
+      within(timerCard()).getByRole("button", { name: "Yes, still on it" }),
+    ).toBeInTheDocument();
+    expect(
+      within(timerCard()).getByRole("button", {
+        name: "Switch to Sharpen knives",
+      }),
+    ).toBeInTheDocument();
+    // One button per *other* task: none for the one it is asking about.
+    expect(
+      screen.queryByRole("button", { name: "Switch to Write spec" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("offers every other task, in list order", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          tasks: [
+            sessionTask({ taskId: "t1", title: "Write spec" }),
+            sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+            sessionTask({ taskId: "t3", title: "Order fish" }),
+          ],
+          openSegment: {
+            id: "seg1",
+            taskId: "t2",
+            startedAt: startedMinutesAgo(15),
+            endedAt: null,
+          },
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    expect(screen.getByText("Still on “Sharpen knives”?")).toBeInTheDocument();
+    const group = screen.getByRole("group", {
+      name: "Still on “Sharpen knives”?",
+    });
+    expect(
+      within(group)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([
+      "Yes, still on it",
+      "Switch to Write spec",
+      "Switch to Order fish",
+    ]);
+  });
+
+  it("is already asking, once, when the session loads on a segment 20 minutes old", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          plannedMin: 50,
+          startedAt: startedMinutesAgo(20),
+          tasks: TWO_TASKS,
+          openSegment: {
+            id: "seg1",
+            taskId: "t1",
+            startedAt: startedMinutesAgo(20),
+            endedAt: null,
+          },
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    expect(screen.getAllByText(/^Still on /)).toHaveLength(1);
+    expect(
+      screen.getAllByRole("button", { name: "Yes, still on it" }),
+    ).toHaveLength(1);
+
+    // Still once, however long it is left standing.
+    advance(5 * MINUTE);
+    expect(screen.getAllByText(/^Still on /)).toHaveLength(1);
+  });
+
+  it("measures from the segment, not from the session", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          plannedMin: 50,
+          startedAt: startedMinutesAgo(30),
+          tasks: TWO_TASKS,
+          openSegment: {
+            id: "seg2",
+            taskId: "t2",
+            startedAt: startedMinutesAgo(5),
+            endedAt: null,
+          },
+        }),
+      ),
+    });
+
+    await renderFocus();
+    expect(question()).not.toBeInTheDocument();
+
+    advance(10 * MINUTE);
+    expect(screen.getByText("Still on “Sharpen knives”?")).toBeInTheDocument();
+  });
+
+  it("goes away on yes and asks again fifteen minutes after that", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    // Answered a little late, so the next wait visibly runs from the answer
+    // and not from a multiple of the segment's start.
+    advance(17 * MINUTE);
+    fireEvent.click(stillOn());
+
+    expect(question()).not.toBeInTheDocument();
+    // Nothing left the client: "yes" is not a request.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    advance(15 * MINUTE - SECOND);
+    expect(question()).not.toBeInTheDocument();
+
+    advance(SECOND);
+    expect(screen.getByText("Still on “Write spec”?")).toBeInTheDocument();
+  });
+
+  it("switches from the prompt and starts the new segment's wait fresh", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })),
+      [switchKey("s1")]: switchedTo("t2"),
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    fireEvent.click(switchTo("Sharpen knives"));
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1/switch`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ taskId: "t2" }),
+      }),
+    );
+    await settle();
+
+    expect(question()).not.toBeInTheDocument();
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+
+    advance(15 * MINUTE - SECOND);
+    expect(question()).not.toBeInTheDocument();
+
+    advance(SECOND);
+    expect(screen.getByText("Still on “Sharpen knives”?")).toBeInTheDocument();
+    expect(switchTo("Write spec")).toBeInTheDocument();
+  });
+
+  it("starts the wait fresh after a switch made from the list", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })),
+      [switchKey("s1")]: switchedTo("t2"),
+    });
+
+    await renderFocus();
+    advance(10 * MINUTE);
+    fireEvent.click(listRow(/^Sharpen knives/));
+    await settle();
+
+    // Fifteen minutes into the session, five into the new segment.
+    advance(5 * MINUTE);
+    expect(question()).not.toBeInTheDocument();
+
+    advance(10 * MINUTE - SECOND);
+    expect(question()).not.toBeInTheDocument();
+
+    advance(SECOND);
+    expect(screen.getByText("Still on “Sharpen knives”?")).toBeInTheDocument();
+  });
+
+  it("does not carry a yes over onto the next segment", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })),
+      // A server whose clock runs three minutes behind this one: the new
+      // segment's `startedAt` is earlier than the yes below, which is the one
+      // arrangement where a yes kept by time alone would still apply to it.
+      [switchKey("s1")]: () =>
+        Promise.resolve(
+          jsonResponse(200, {
+            ...session({ tasks: TWO_TASKS }),
+            openSegment: {
+              id: "seg2",
+              taskId: "t2",
+              startedAt: new Date(Date.now() - 3 * MINUTE).toISOString(),
+              endedAt: null,
+            },
+          }),
+        ),
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    fireEvent.click(stillOn());
+    advance(MINUTE);
+    fireEvent.click(listRow(/^Sharpen knives/));
+    await settle();
+
+    // Fifteen minutes from the segment's own start, not from the yes that
+    // answered for the segment before it.
+    advance(12 * MINUTE - SECOND);
+    expect(question()).not.toBeInTheDocument();
+
+    advance(SECOND);
+    expect(screen.getByText("Still on “Sharpen knives”?")).toBeInTheDocument();
+  });
+
+  it("never asks in a single-task session, even at sixty minutes", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          plannedMin: 90,
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+    });
+
+    await renderFocus();
+    advance(60 * MINUTE);
+
+    expect(question()).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Yes, still on it" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides behind the end dialog and returns when it is cancelled", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    expect(question()).toBeInTheDocument();
+
+    // End is live while the prompt is showing.
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Yes, still on it" }),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByText("Still on “Write spec”?")).toBeInTheDocument();
+  });
+
+  it("stays hidden when the wait runs out with the end dialog already open", async () => {
+    route({ [GET_ACTIVE]: ok(session({ plannedMin: 90, tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    advance(14 * MINUTE);
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    advance(2 * MINUTE);
+
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("leaves extend and the task list working while it is showing", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [extendKey("s1")]: ok(session({ plannedMin: 35, tasks: TWO_TASKS })),
+      [switchKey("s1")]: switchedTo("t2"),
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    expect(question()).toBeInTheDocument();
+    // The countdown kept running underneath it.
+    expect(digits()).toBe("10:00");
+
+    const addTen = screen.getByRole("button", { name: "Add 10 min" });
+    expect(addTen).toBeEnabled();
+    fireEvent.click(addTen);
+    await settle();
+
+    expect(callsTo("PATCH", `${SESSIONS}/s1`)).toHaveLength(1);
+    expect(digits()).toBe("20:00");
+    // An extend opens no segment, so the question is still standing.
+    expect(screen.getByText("Still on “Write spec”?")).toBeInTheDocument();
+
+    fireEvent.click(listRow(/^Sharpen knives/));
+    await settle();
+
+    expect(callsTo("POST", `${SESSIONS}/s1/switch`)).toHaveLength(1);
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+    expect(question()).not.toBeInTheDocument();
+  });
+
+  it("is out of the way while a switch is in flight, and back if it is refused", async () => {
+    const switched = deferred();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: () => switched.promise,
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    fireEvent.click(switchTo("Sharpen knives"));
+
+    expect(question()).not.toBeInTheDocument();
+
+    await act(async () => {
+      switched.resolve(jsonResponse(500, { error: "Internal error" }));
+      await switched.promise;
+    });
+    await settle();
+
+    // The clock never left the first task, and it has still been on it for
+    // fifteen minutes.
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /couldn't switch tasks/i,
+    );
+    expect(screen.getByText("Still on “Write spec”?")).toBeInTheDocument();
+  });
+
+  it("lands on the ended-elsewhere picker when a switch from the prompt finds the session dead", async () => {
+    const onEnd = vi.fn();
+    route({
+      [GET_ACTIVE]: sequence(ok(session({ tasks: TWO_TASKS })), noContent),
+      [LIST_TASKS]: ok([task({ id: "t1", title: "Write spec" })]),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+    });
+
+    const { onSessionChange } = await renderFocus({ onEnd });
+    advance(15 * MINUTE);
+    const pressed = switchTo("Sharpen knives");
+    pressed.focus();
+    fireEvent.click(pressed);
+    await settle();
+    await settle();
+
+    expect(callsTo("GET", ACTIVE)).toHaveLength(2);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "That session was already wrapped up somewhere else.",
+    );
+    expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+    expect(question()).not.toBeInTheDocument();
+    // The button that was pressed went with the session; focus is on the
+    // picker, not the page.
+    expect(
+      screen.getByRole("region", { name: /tasks for this session/i }),
+    ).toHaveFocus();
+    expect(onSessionChange).toHaveBeenLastCalledWith(null);
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks in a polite live region that exists before it has anything to say", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+
+    // Two in the timer card: the Timer's bell and this one, both empty.
+    const regions = within(timerCard()).getAllByRole("status");
+    expect(regions).toHaveLength(2);
+    const region = regions[1];
+    expect(region).toBeEmptyDOMElement();
+
+    advance(15 * MINUTE);
+
+    // The same node, now carrying the question — and only the question: the
+    // buttons sit beside it, not inside what is read out.
+    expect(within(timerCard()).getAllByRole("status")[1]).toBe(region);
+    expect(region).toHaveTextContent("Still on “Write spec”?");
+    expect(region).not.toContainElement(stillOn());
+  });
+
+  it("does not take focus when it appears", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    const working = listRow(/^Write spec/);
+    working.focus();
+    advance(15 * MINUTE);
+
+    expect(question()).toBeInTheDocument();
+    expect(working).toHaveFocus();
+  });
+
+  it("leaves focus on the page alone when nothing had it", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+
+    expect(question()).toBeInTheDocument();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("hands focus to the running session when yes takes the focused button away", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    const yes = stillOn();
+    yes.focus();
+    fireEvent.click(yes);
+
+    expect(question()).not.toBeInTheDocument();
+    expect(document.body).not.toHaveFocus();
+    expect(timerCard()).toHaveFocus();
+  });
+
+  it("hands focus to the running session when a switch takes the focused button away", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: switchedTo("t2"),
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    const pressed = switchTo("Sharpen knives");
+    pressed.focus();
+    fireEvent.click(pressed);
+    await settle();
+
+    expect(document.body).not.toHaveFocus();
+    expect(timerCard()).toHaveFocus();
+  });
+
+  it("does not move focus that was somewhere else when the prompt goes", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: switchedTo("t2"),
+    });
+
+    await renderFocus();
+    advance(15 * MINUTE);
+    const tapped = listRow(/^Sharpen knives/);
+    tapped.focus();
+    fireEvent.click(tapped);
+    await settle();
+
+    expect(question()).not.toBeInTheDocument();
+    expect(tapped).toHaveFocus();
+  });
+});
+
+describe("Focus number keys", () => {
+  const TWO_TASKS = [
+    sessionTask({ taskId: "t1", title: "Write spec" }),
+    sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+  ];
+  const SWITCHED = {
+    ...session({ tasks: TWO_TASKS }),
+    openSegment: {
+      id: "seg2",
+      taskId: "t2",
+      startedAt: new Date(NOW).toISOString(),
+      endedAt: null,
+    },
+  };
+
+  const press = (key: string, init: KeyboardEventInit = {}) => {
+    fireEvent.keyDown(document.activeElement ?? document.body, {
+      key,
+      ...init,
+    });
+  };
+
+  const switches = () => callsTo("POST", `${SESSIONS}/s1/switch`);
+
+  it("switches to the task at that position in the list", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: ok(SWITCHED),
+    });
+
+    await renderFocus();
+    press("2");
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${SESSIONS}/s1/switch`,
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ taskId: "t2" }),
+      }),
+    );
+    await settle();
+
+    expect(currentRowName()).toContain("Sharpen knives, Working on this now");
+
+    // And back: the listener follows the session as it changes.
+    press("1");
+    expect(switches()).toHaveLength(2);
+    expect(String(switches()[1]?.[1]?.body)).toBe(
+      JSON.stringify({ taskId: "t1" }),
+    );
+  });
+
+  it("does nothing for the active task's own number, or a number with no row", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    press("1");
+    press("3");
+    press("9");
+    press("0");
+
+    expect(switches()).toHaveLength(0);
+    expect(currentRowName()).toContain("Write spec, Working on this now");
+  });
+
+  it("goes through the same in-flight guard as a tap", async () => {
+    const switched = deferred();
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: () => switched.promise,
+    });
+
+    await renderFocus();
+    press("2");
+    press("1");
+    press("2");
+
+    expect(switches()).toHaveLength(1);
+
+    await act(async () => {
+      switched.resolve(jsonResponse(200, SWITCHED));
+      await switched.promise;
+    });
+    await settle();
+  });
+
+  it("is ignored while typing in a field", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    const typed = [
+      document.createElement("input"),
+      document.createElement("textarea"),
+      document.createElement("select"),
+      Object.assign(document.createElement("div"), { tabIndex: 0 }),
+    ];
+    typed[3]?.setAttribute("contenteditable", "true");
+
+    try {
+      for (const element of typed) {
+        document.body.append(element);
+        element.focus();
+        expect(element).toHaveFocus();
+        press("2");
+      }
+    } finally {
+      for (const element of typed) {
+        element.remove();
+      }
+    }
+
+    expect(switches()).toHaveLength(0);
+  });
+
+  it("is ignored with a modifier held", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+    press("2", { ctrlKey: true });
+    press("2", { metaKey: true });
+    press("2", { altKey: true });
+    press("2", { shiftKey: true });
+
+    expect(switches()).toHaveLength(0);
+  });
+
+  it("is ignored while the end dialog is open, and works again once it closes", async () => {
+    route({
+      [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })),
+      [switchKey("s1")]: ok(SWITCHED),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    press("2");
+    // From the page as well as from inside the dialog.
+    fireEvent.keyDown(document.body, { key: "2" });
+
+    expect(switches()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(document.body, { key: "2" });
+
+    expect(switches()).toHaveLength(1);
+    await settle();
+  });
+
+  it("is ignored in a single-task session", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+    });
+
+    await renderFocus();
+    press("1");
+    press("2");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("listens only for as long as a session is running", async () => {
+    const live = new Set<unknown>();
+    const add = vi.spyOn(document, "addEventListener");
+    const remove = vi.spyOn(document, "removeEventListener");
+    add.mockImplementation((type: string, listener: unknown) => {
+      if (type === "keydown") {
+        live.add(listener);
+      }
+    });
+    remove.mockImplementation((type: string, listener: unknown) => {
+      if (type === "keydown") {
+        live.delete(listener);
+      }
+    });
+
+    try {
+      route({
+        // Nothing open; then the session a start lands on; then, for the
+        // probe a 409 sets off, nothing again.
+        [GET_ACTIVE]: sequence(
+          noContent,
+          ok(session({ tasks: TWO_TASKS })),
+          noContent,
+        ),
+        [LIST_TASKS]: ok([
+          task({ id: "t1", title: "Write spec" }),
+          task({ id: "t2", title: "Sharpen knives" }),
+        ]),
+        [START]: json(201, session({ tasks: TWO_TASKS })),
+        [switchKey("s1")]: json(409, { error: "Conflict" }),
+      });
+
+      await renderFocus();
+      // The setup screen: no shortcut to listen for.
+      expect(live.size).toBe(0);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Write spec/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^Sharpen knives/ }));
+      fireEvent.click(startButton());
+      await settle();
+
+      expect(screen.getByText("Time remaining")).toBeInTheDocument();
+      expect(live.size).toBe(1);
+
+      // The session turns out to be dead: back to the picker.
+      fireEvent.click(screen.getByRole("button", { name: /^Sharpen knives/ }));
+      await settle();
+      await settle();
+
+      expect(screen.queryByText("Time remaining")).not.toBeInTheDocument();
+      expect(live.size).toBe(0);
+    } finally {
+      add.mockRestore();
+      remove.mockRestore();
+    }
+  });
+
+  it("shows each row's number and says the keys work, without the number taking over the name", async () => {
+    route({ [GET_ACTIVE]: ok(session({ tasks: TWO_TASKS })) });
+
+    await renderFocus();
+
+    expect(
+      screen.getByText(
+        "Pick another one to move the clock onto it, or press its number key (1–2).",
+      ),
+    ).toBeInTheDocument();
+
+    const first = screen.getByRole("button", { name: /^Write spec/ });
+    const second = screen.getByRole("button", { name: /^Sharpen knives/ });
+    expect(within(first).getByText("1")).toBeVisible();
+    expect(within(second).getByText("2")).toBeVisible();
+    expect(first).toHaveAccessibleName(
+      "Write spec, Working on this now, key 1",
+    );
+    expect(second).toHaveAccessibleName("Sharpen knives, key 2");
+  });
+
+  it("numbers only the first nine rows", async () => {
+    const tasks = Array.from({ length: 11 }, (_, index) =>
+      sessionTask({
+        taskId: `t${String(index + 1)}`,
+        title: `Task ${String.fromCharCode(65 + index)}`,
+      }),
+    );
+    route({ [GET_ACTIVE]: ok(session({ tasks })) });
+
+    await renderFocus();
+
+    expect(
+      screen.getByText(/press its number key \(1–9\)\.$/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Task I/ }),
+    ).toHaveAccessibleName("Task I, key 9");
+    expect(
+      screen.getByRole("button", { name: /^Task J/ }),
+    ).toHaveAccessibleName("Task J");
+  });
+
+  it("offers no numbers and no shortcut wording for a single task", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+    });
+
+    await renderFocus();
+
+    expect(
+      screen.getByText("Pick another one to move the clock onto it."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Write spec/ }),
+    ).toHaveAccessibleName("Write spec, Working on this now");
   });
 });

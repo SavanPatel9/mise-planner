@@ -18,6 +18,7 @@ import {
 import { listTasks } from "../api/tasks";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
 import { SessionEndDialog } from "../components/SessionEndDialog";
+import { SwitchNudge } from "../components/SwitchNudge";
 import { Timer } from "../components/Timer";
 import { remainingMs } from "../components/timerClock";
 
@@ -141,7 +142,25 @@ function pickLabel(task: Task, order: number, pickedCount: number): string {
   return parts.join(", ");
 }
 
-function sessionRowLabel(task: SessionTaskDto, isActive: boolean): string {
+/**
+ * The last number key that switches: rows past it have no shortcut and show
+ * no number.
+ */
+const SHORTCUT_ROWS_MAX = 9;
+
+/**
+ * Where a number key is typing rather than switching. An attribute selector
+ * for `contenteditable` rather than `isContentEditable`, which jsdom does not
+ * implement.
+ */
+const TYPING_TARGETS =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+
+function sessionRowLabel(
+  task: SessionTaskDto,
+  isActive: boolean,
+  shortcut: number | null,
+): string {
   const parts = [task.title];
   if (isActive) {
     parts.push("Working on this now");
@@ -154,6 +173,11 @@ function sessionRowLabel(task: SessionTaskDto, isActive: boolean): string {
   }
   if (task.lastNote !== null) {
     parts.push(`Where you left off: ${task.lastNote}`);
+  }
+  // Last, so the row is still named by its title; in words, because the badge
+  // that shows the number is hidden from the name.
+  if (shortcut !== null) {
+    parts.push(`key ${String(shortcut)}`);
   }
   return parts.join(", ");
 }
@@ -625,6 +649,63 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
         openSession.tasks[0]?.taskId ??
         null);
 
+  // Switching only means something with a second task to switch to: the
+  // nudge, the number keys and the numbers on the rows all hang off this.
+  const multiTask = openSession !== null && openSession.tasks.length >= 2;
+
+  // The number-key switch as the latest render would do it. The listener
+  // below is added once per running session, so it reaches the current
+  // `handleSwitch` (and through it the in-flight guard) by this ref rather
+  // than by closing over one render's copy.
+  const switchByPosition = useRef<(position: number) => void>(() => undefined);
+  useEffect(() => {
+    switchByPosition.current = (position) => {
+      const target = openSession?.tasks[position - 1];
+      if (openSession === null || target === undefined || endOpen) {
+        return;
+      }
+      // The same call a tap on that row makes; the active task's own number
+      // is the no-op it is there.
+      handleSwitch(openSession, target.taskId, activeTaskId);
+    };
+  });
+
+  useEffect(() => {
+    if (!multiTask) {
+      return;
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.defaultPrevented ||
+        event.repeat ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey ||
+        !/^[1-9]$/.test(event.key)
+      ) {
+        return;
+      }
+      if (
+        event.target instanceof Element &&
+        event.target.closest(TYPING_TARGETS) !== null
+      ) {
+        return;
+      }
+
+      switchByPosition.current(Number(event.key));
+    };
+
+    // On the document, as the end dialog's Escape is: the shortcut is the
+    // screen's, wherever focus happens to be. Gone with the running session.
+    document.addEventListener("keydown", onKeyDown);
+
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [multiTask]);
+
   /**
    * Whether the server will fall back to splitting this session's time evenly,
    * which is what it does when a multi-task session recorded no switch at all.
@@ -884,6 +965,28 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
               Planned: {openSession.plannedMin} minutes.
             </p>
 
+            {/* "Still on this?" once the clock has sat on one task for a
+                while. Mounted for the whole multi-task session so its live
+                region exists before it speaks; out of the way while the end
+                dialog is up or a switch is already being answered. */}
+            {multiTask && openSession.openSegment !== null ? (
+              <SwitchNudge
+                segment={openSession.openSegment}
+                activeTitle={
+                  openSession.tasks.find((task) => task.taskId === activeTaskId)
+                    ?.title ?? ""
+                }
+                others={openSession.tasks.filter(
+                  (task) => task.taskId !== activeTaskId,
+                )}
+                suppressed={endOpen || pending === "switch"}
+                onSwitch={(taskId) => {
+                  handleSwitch(openSession, taskId, activeTaskId);
+                }}
+                focusFallback={sessionRef}
+              />
+            ) : null}
+
             {/* The bell's call to action, and only ever a button: nothing on
                 this screen opens the finish dialog on its own, so a session
                 left running past its time is still the user's to extend. */}
@@ -959,12 +1062,18 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
               Tasks in this session
             </h3>
             <p className="mt-1 text-xs text-slate-600">
-              Pick another one to move the clock onto it.
+              Pick another one to move the clock onto it
+              {multiTask
+                ? `, or press its number key (1–${String(Math.min(openSession.tasks.length, SHORTCUT_ROWS_MAX))})`
+                : null}
+              .
             </p>
 
             <ul className="mt-2 divide-y divide-slate-100 rounded-md border border-slate-200 bg-white">
-              {openSession.tasks.map((task) => {
+              {openSession.tasks.map((task, index) => {
                 const isActive = task.taskId === activeTaskId;
+                const shortcut =
+                  multiTask && index < SHORTCUT_ROWS_MAX ? index + 1 : null;
                 return (
                   <li key={task.taskId}>
                     {/* Rows stay enabled while a mutation is in flight: the
@@ -977,13 +1086,28 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
                         handleSwitch(openSession, task.taskId, activeTaskId);
                       }}
                       aria-current={isActive ? "true" : undefined}
-                      aria-label={sessionRowLabel(task, isActive)}
-                      className={
-                        isActive
-                          ? `${SESSION_ROW_CLASSES} bg-slate-50`
-                          : SESSION_ROW_CLASSES
-                      }
+                      aria-label={sessionRowLabel(task, isActive, shortcut)}
+                      className={[
+                        SESSION_ROW_CLASSES,
+                        isActive ? "bg-slate-50" : "",
+                        // Room for the number badge, which is positioned
+                        // rather than laid out so the row's content stays as
+                        // it was.
+                        multiTask ? "relative pl-12" : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ")}
                     >
+                      {/* The row's number key, for the eye; the label above
+                          carries it in words. */}
+                      {shortcut !== null ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-4 top-3 flex size-5 items-center justify-center rounded border border-slate-300 text-xs font-medium text-slate-600"
+                        >
+                          {shortcut}
+                        </span>
+                      ) : null}
                       <span
                         className={
                           isActive
