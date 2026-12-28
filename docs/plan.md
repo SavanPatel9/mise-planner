@@ -937,6 +937,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## Post-MVP backlog — findings from live use (Savan, 2026-12; not yet planned)
 
+**B1 and B5 are planned as M9 below (2026-12-28); B2–B4 are still unplanned.**
 Candidate work from multi-day daily-driver use, recorded at milestone/idea
 level only. Needs a planning round and Savan's approval before any breakdown.
 None are MVP defects — the full loop verified clean in live use.
@@ -1113,6 +1114,53 @@ T1→T4; T3 and T4's web half could later run parallel to API work if split.
       404s); expired `user_sessions` rows are pruned opportunistically
       (e.g. during the daily rollover claim); planner maps a concurrent
       task-delete (P2003) to an operational error, not a 500.
+
+---
+
+## M9 — Daily-use polish (backlog B1 and B5 plus M8 carry-overs; drafted and task list approved by Savan 2026-12-28)
+
+Small, mostly-web tasks that protect segment accuracy and smooth the daily
+loop. No schema change is expected in any of them; a task that turns out to
+need one stops and reports. T1–T4 are independent of each other; T1 and T4
+both edit `Focus.tsx`, so run those two sequentially.
+
+- [ ] **M9-T1 — Active-task switch nudge (B1) [dispatch: paste]**
+  - depends-on: —
+  - files: `apps/web/src/pages/Focus.tsx` (+ a small component/hook beside it if cleaner), `apps/web/src/pages/Focus.test.tsx`
+  - decisions (Savan, 2026-12-28): ask after 15 minutes on the same task; visual only, no sound.
+  - accept:
+    - In a session with two or more tasks, after 15 continuous minutes on the active task Focus shows a prompt inside the timer card: "Still on <task>?" with "Yes, still on it" and one button per other task. Choosing another task switches through the existing switch path; "Yes" dismisses and re-arms the 15 minutes. A manual switch also re-arms it.
+    - The 15 minutes are measured from the open segment's `startedAt`, so a reload or a tab left in the background neither loses nor double-fires the prompt.
+    - Single-task sessions never show it. It never blocks the timer, End, or extend.
+    - A keyboard shortcut switches tasks without the mouse (number keys 1–9 in list order), ignored while focus is in a text field or the end dialog; the shortcut is discoverable in the task list's text.
+    - Announced politely to screen readers; focus is not stolen from what the user is doing.
+
+- [ ] **M9-T2 — Morning default to Dump (B5) [dispatch: paste]**
+  - depends-on: —
+  - files: `apps/web/src/App.tsx`, `apps/api/src/routes/settings.ts` or `routes/dump.ts` + service (one read), `packages/shared`, tests
+  - decision (Savan, 2026-12-28, by default): "morning" means the first visit of the local day with no dump yet — no clock threshold.
+  - accept:
+    - The API exposes whether the user has saved a brain-dump today (a `DUMP`-source task created within the user's local day, via `localDayStart`), scoped by `userId`.
+    - On load, the shell lands on Capture when that is false and on Today otherwise. An open session still wins: the shell goes to Focus as it does now.
+    - Always skippable: navigating away sticks for the rest of that browser session, and nothing forces a dump. A failed read falls back to Today.
+    - Dumps remain possible at any time.
+
+- [ ] **M9-T3 — M8 carry-overs [dispatch: paste]**
+  - depends-on: —
+  - files: `apps/api/src/services/googleCalendar.ts`, `apps/web/src/pages/Summary.tsx`, `apps/web/src/pages/Tasks.tsx`, tests
+  - accept:
+    - All-day calendar events build their busy interval from `localDayStart`, so a DST-nonexistent midnight no longer shifts them (same rule as F11), with a Santiago-class test.
+    - Summary does not fetch on every keystroke of a partially typed date: only a complete, valid date triggers a read (M7-T2 follow-up).
+    - The converted-delete notice on Tasks is announced reliably: its status region is present before the message is inserted, without colliding with the app shell's status region in tests (M8-T1 deviation 5).
+
+- [ ] **M9-T4 — Auto-closed session notice [dispatch: paste]**
+  - depends-on: M9-T1 (both edit `Focus.tsx`)
+  - files: `apps/api/src/services/sessions.ts` (one read) + route + shared type, `apps/web/src/pages/Focus.tsx`, tests
+  - decision (Savan, 2026-12-28): notice only — no late outcome entry.
+  - accept:
+    - The API can report the user's most recent ended session when it was closed automatically (ended with every outcome null), scoped by `userId`; a session the user ended is never reported.
+    - Focus's picker shows once, per such session: "Your last session was closed automatically because it was left running." with the task titles and the recorded end time. Dismissing it, or starting a new session, clears it for good on that device (remembered client-side by session id; no schema change).
+    - Nothing about the closed session is editable from the notice.
 
 ---
 
