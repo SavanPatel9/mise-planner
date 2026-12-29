@@ -1170,7 +1170,7 @@ both edit `Focus.tsx`, so run those two sequentially.
     - Focus's picker shows once, per such session: "Your last session was closed automatically because it was left running." with the task titles and the recorded end time. Dismissing it, or starting a new session, clears it for good on that device (remembered client-side by session id; no schema change).
     - Nothing about the closed session is editable from the notice.
 
-## M10 — End-of-day prompt (backlog B4; drafted 2026-12-29 from Savan's decisions; task list approved by Savan 2026-12-29)
+## M10 — End-of-day prompt (backlog B4; drafted 2026-12-29 from Savan's decisions; task list approved by Savan 2026-12-29; all three tasks merged 2026-12-29, deploy and live checks pending)
 
 Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an in-app nudge only for now (no cron, no email, no browser notification — may expand later); it appears from a fixed 6 pm in the stored timezone; the narrative is written on a button press, one Claude call, stored.
 
@@ -1188,7 +1188,10 @@ Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an
     - Announced politely through a status region that exists before its text; nothing relies on colour alone.
     - A failed settings read shows no prompt.
 
-- [ ] **M10-T2 — Day narrative: storage and generation API [dispatch: paste] [migration]**
+- [x] **M10-T2 — Day narrative: storage and generation API [dispatch: paste] [migration]** — done 2026-12-29, merged to main as `7540267` (fast-forward). Gate on main: typecheck, lint, format and build clean; API 1225 tests green; web 542 of 544 in the full run at load ~18 (`App.test.tsx` "keeps the save in flight across a view change" and `Settings.test.tsx` "clears the previous success line"), both files 100/100 twice alone. Migration `20261229190152_add_day_summary` (new `DaySummary` table, unique `(userId, date)`, cascading FK; additive) applied to the dev database by the worker; **production applies it on the next deploy. Live check not yet run; no real Claude call has been made.**
+  - built: `GET /api/summary` gains `narrative` and `narrativeUpdatedAt` (null without a row); `POST /api/summary/narrative { date }` → 200 `{ narrative, narrativeUpdatedAt }`, 400 for a malformed body or a day after today, 409 "There's nothing on that day to write up." with no Claude call, 429 from its own limiter (5 per 10 minutes per user), 503/502 for Claude failures as the parse route answers, storing nothing; prompt is a constant system message plus the day as escaped JSON in `<day_data>` tags; effort low, 2,000-character cap.
+  - deviations: shared Claude client, model and failure classification lifted into a new `services/claude.ts` (exports from `claudeParser.ts` broke `dump.test.ts`'s module mock); the column is `date`, not `day` as this plan first said; future-day and empty-day refusals spend a limiter slot (known only after database reads); the summary router is now a factory, `createSummaryRouter`; two `Summary.test.tsx` fixtures gained the two null fields.
+  - handoff: M10-T3 — shared types `WriteDayNarrativeInput` and `DayNarrativeResponse`; the 409 and 429 bodies above.
   - depends-on: none (independent of T1)
   - files: `apps/db/prisma/schema.prisma` + one migration (new `DaySummary` model: `userId`, `day` as a date, `narrative`, timestamps; unique on user and day; FK indexed, explicit `onDelete`), a new service beside `claudeParser.ts`, `apps/api/src/routes/summary.ts`, shared types, tests. Savan copies the db app's env file into the worktree himself for the migration.
   - accept:
@@ -1198,7 +1201,10 @@ Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an
     - Behind its own tight rate limiter, like the parse route. Task titles and notes are never logged; a Claude failure answers with the parser's existing error shape and stores nothing.
     - The migration is additive and the build's `migrate deploy` applies it.
 
-- [ ] **M10-T3 — Day narrative on the Summary screen [dispatch: paste]**
+- [x] **M10-T3 — Day narrative on the Summary screen [dispatch: paste]** — done 2026-12-29, merged to main as `7ac311b` (fast-forward). Gate on main: typecheck, lint, format and build clean; API 1225 tests green; web 562 of 563 in the first full run (`Settings.test.tsx` "saves an unchanged selection", which passes 3/3 alone) and 563 of 563 in the second. Web only. **Live check not yet run; no real Claude call has been made.**
+  - built: `writeDayNarrative(date)` in `apps/web/src/api/summary.ts`; on a non-empty day Summary shows "Write up my day" ("Writing…" while in flight, then "Rewrite" on the same button) and the narrative above the table under "Write-up" with "Written <date, time>"; write-up state is a map keyed by day, so an answer can only land under the day it was asked for; the narrative is a React text child of one `whitespace-pre-line` paragraph.
+  - copy: busy "Writing up your day — this takes a few seconds."; 429 "You've asked for several write-ups in a row. Try again in a few minutes."; 409 the server's message; anything else "Couldn't write up the day. Try again." (a 502/503 body is never rendered).
+  - deviations: the status region announces "Your write-up is ready." and does not read the narrative out; a failure line is kept per day and still shows on returning to that day; test helpers `liveRegion`/`liveRegionCount` now mean the one status region without an `aria-label`.
   - depends-on: M10-T2 (API), M10-T1 (both touch `Summary.tsx`)
   - files: `apps/web/src/pages/Summary.tsx`, `apps/web/src/api/summary.ts`, tests
   - accept:
