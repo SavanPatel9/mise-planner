@@ -17,6 +17,11 @@ import type {
 } from "@mise/shared";
 
 import { AppError } from "../errors.js";
+import {
+  localDay,
+  localDayStart,
+  resolvableZoneOrDefault,
+} from "../timezone.js";
 
 /**
  * The source an API create records. Set explicitly because the Prisma column
@@ -220,6 +225,35 @@ export interface TaskClient {
   ) => Promise<T>;
 }
 
+/** The zone the day is measured in, read the way `services/summary.ts` reads it. */
+interface FindTimeZoneArgs {
+  where: { id: string };
+  select: { timezone: true };
+}
+
+/** The existence probe behind `hasDumpedToday`: a key column, of one row. */
+interface ProbeDumpArgs {
+  where: UserScope & { source: typeof DUMP; createdAt: { gte: Date } };
+  select: { id: true };
+}
+
+/**
+ * The two statements `hasDumpedToday` issues, narrowed like `TaskClient` so a
+ * test can pass a double. Its own interface rather than two more members of
+ * `TaskClient`: this `findFirst` takes a different `where` from the one the
+ * transactions use, and the zone read belongs to no other function here.
+ */
+export interface DumpTodayClient {
+  user: {
+    findUnique: (
+      args: FindTimeZoneArgs,
+    ) => Promise<{ timezone: string } | null>;
+  };
+  task: {
+    findFirst: (args: ProbeDumpArgs) => Promise<{ id: string } | null>;
+  };
+}
+
 export interface ListTasksFilter {
   status?: TaskStatus | undefined;
 }
@@ -373,6 +407,47 @@ export async function bulkCreateTasks(
   });
 
   return rows.map(toTaskDto);
+}
+
+/**
+ * Whether this user has saved a brain-dump today: at least one `DUMP`-source
+ * task created at or after the start of their local day. The day is the stored
+ * zone's, built the way `getDaySummary` builds its own — `localDay` for which
+ * day `now` falls on, `localDayStart` for the instant it began — so this
+ * agrees with every other day boundary in the API.
+ *
+ * An existence probe (`findFirst` selecting the key alone), not a list or a
+ * count: one row answers the question.
+ *
+ * Known and accepted: the tasks are the only record that a dump was saved, so
+ * if the user hard-deletes every task from today's dump the answer goes back
+ * to `false`.
+ */
+export async function hasDumpedToday(
+  userId: string,
+  now: Date = new Date(),
+  client: DumpTodayClient = prisma,
+): Promise<boolean> {
+  const user = await client.user.findUnique({
+    where: { id: userId },
+    select: { timezone: true },
+  });
+  if (user === null) {
+    // Below `requireAuth`, so `deserializeUser` found this row in the same
+    // request: its absence is a bug, not a client error — a 500, naming no
+    // user, as in `services/summary.ts`.
+    throw new Error("tasks: the session's user row is gone");
+  }
+
+  const zone = resolvableZoneOrDefault(user.timezone);
+  const dayStart = localDayStart(localDay(now, zone), zone);
+
+  const row = await client.task.findFirst({
+    where: { userId, source: DUMP, createdAt: { gte: dayStart } },
+    select: { id: true },
+  });
+
+  return row !== null;
 }
 
 /**

@@ -24,6 +24,7 @@ const db = vi.hoisted(() => ({
   taskCreate: vi.fn(),
   taskCreateMany: vi.fn(),
   taskCreateManyAndReturn: vi.fn(),
+  taskFindFirst: vi.fn(),
 }));
 
 vi.mock("@mise/db", () => ({
@@ -37,6 +38,7 @@ vi.mock("@mise/db", () => ({
       create: db.taskCreate,
       createMany: db.taskCreateMany,
       createManyAndReturn: db.taskCreateManyAndReturn,
+      findFirst: db.taskFindFirst,
     },
     $transaction: db.transaction,
   },
@@ -126,6 +128,37 @@ function findUniqueDouble(args: FindArgs): Promise<unknown> {
   return Promise.resolve(
     row === undefined ? null : { id: row.id, email: row.email, name: row.name },
   );
+}
+
+/** A row of the fake `Task` table, in the columns the dumped-today probe filters on. */
+interface TaskRow {
+  id: string;
+  userId: string;
+  source: "DUMP" | "MANUAL";
+  createdAt: Date;
+}
+
+let tasks: TaskRow[] = [];
+
+interface ProbeArgs {
+  where: { userId: string; source: string; createdAt: { gte: Date } };
+  select: { id: true };
+}
+
+/**
+ * `task.findFirst` for `hasDumpedToday`: applies the statement's own `where`
+ * to the fake table, so scoping and the day boundary are what the route is
+ * seen to do rather than what a canned answer says.
+ */
+function findFirstDouble(args: ProbeArgs): Promise<{ id: string } | null> {
+  const row = tasks.find(
+    (task) =>
+      task.userId === args.where.userId &&
+      task.source === args.where.source &&
+      task.createdAt.getTime() >= args.where.createdAt.gte.getTime(),
+  );
+
+  return Promise.resolve(row === undefined ? null : { id: row.id });
 }
 
 /** The rollover's transaction: the house `(run) => run(tx)` shape. */
@@ -290,6 +323,7 @@ describe("the dump router", () => {
     vi.stubEnv("WEB_ORIGIN", "http://localhost:5173");
 
     users = defaultUserTable();
+    tasks = [];
 
     for (const spy of [
       db.findUnique,
@@ -300,6 +334,7 @@ describe("the dump router", () => {
       db.taskCreate,
       db.taskCreateMany,
       db.taskCreateManyAndReturn,
+      db.taskFindFirst,
       parser.parseBrainDump,
     ]) {
       spy.mockReset();
@@ -310,6 +345,7 @@ describe("the dump router", () => {
     // nothing — the state every test here is set up for.
     db.claimDay.mockResolvedValue({ count: 0 });
     db.transaction.mockImplementation(runInTransaction);
+    db.taskFindFirst.mockImplementation(findFirstDouble);
     parser.parseBrainDump.mockResolvedValue(fixtureTasks());
   });
 
@@ -615,6 +651,182 @@ describe("the dump router", () => {
       expect(parser.parseBrainDump).toHaveBeenCalledTimes(
         DUMP_RATE_LIMIT_MAX + 1,
       );
+    });
+  });
+
+  describe("GET /today", () => {
+    // 15:00 UTC on 2026-12-29 is 09:00 that day in America/Chicago (user A,
+    // UTC-6), whose local day began at 06:00 UTC.
+    const NOW = new Date("2026-12-29T15:00:00.000Z");
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(NOW);
+    });
+
+    async function dumpedToday(
+      user: Express.User = SESSION_USER_A,
+    ): Promise<unknown> {
+      const { app, cookie } = await signedInApp(user);
+      const response = await request(app)
+        .get("/api/dump/today")
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+
+      return response.body;
+    }
+
+    it("is true when a DUMP task was created today", async () => {
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-29T14:00:00.000Z"),
+        },
+      ];
+
+      expect(await dumpedToday()).toEqual({ dumpedToday: true });
+    });
+
+    it("is false when today's only tasks are MANUAL", async () => {
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_A_ID,
+          source: "MANUAL",
+          createdAt: new Date("2026-12-29T14:00:00.000Z"),
+        },
+      ];
+
+      expect(await dumpedToday()).toEqual({ dumpedToday: false });
+    });
+
+    it("is false when the only DUMP task was created yesterday", async () => {
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-28T20:00:00.000Z"),
+        },
+      ];
+
+      expect(await dumpedToday()).toEqual({ dumpedToday: false });
+    });
+
+    it("draws the day boundary in the stored zone, not in UTC", async () => {
+      // 05:30 UTC on the 29th is the same UTC day as `NOW`, but 23:30 on the
+      // 28th in Chicago: yesterday for user A.
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-29T05:30:00.000Z"),
+        },
+      ];
+      expect(await dumpedToday()).toEqual({ dumpedToday: false });
+
+      // And the other way round: 02:00 UTC on the 30th is still 20:00 on the
+      // 29th in Chicago, so a dump saved at 22:00 UTC on the 29th — a
+      // different UTC day from "now" — is today's.
+      vi.setSystemTime(new Date("2026-12-30T02:00:00.000Z"));
+      tasks = [
+        {
+          id: "t2",
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-29T22:00:00.000Z"),
+        },
+      ];
+      expect(await dumpedToday()).toEqual({ dumpedToday: true });
+    });
+
+    it("counts a task created exactly at the start of the local day", async () => {
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-29T06:00:00.000Z"),
+        },
+      ];
+
+      expect(await dumpedToday()).toEqual({ dumpedToday: true });
+    });
+
+    it("scopes the probe by the session's user, so another user's dump does not count", async () => {
+      tasks = [
+        {
+          id: "t1",
+          userId: USER_B_ID,
+          source: "DUMP",
+          createdAt: new Date("2026-12-29T14:00:00.000Z"),
+        },
+      ];
+
+      expect(await dumpedToday(SESSION_USER_A)).toEqual({ dumpedToday: false });
+      expect(db.taskFindFirst).toHaveBeenCalledTimes(1);
+      expect(db.taskFindFirst).toHaveBeenCalledWith({
+        where: {
+          userId: USER_A_ID,
+          source: "DUMP",
+          createdAt: { gte: new Date("2026-12-29T06:00:00.000Z") },
+        },
+        select: { id: true },
+      });
+    });
+
+    it("refuses an unauthenticated request before any statement", async () => {
+      const response = await request(buildApp()).get("/api/dump/today");
+
+      expect(response.status).toBe(401);
+      expect(response.body).toEqual({ error: "Unauthorized" });
+      expect(db.findUnique).not.toHaveBeenCalled();
+      expect(db.taskFindFirst).not.toHaveBeenCalled();
+    });
+
+    it("neither spends nor answers to the parse limiter", async () => {
+      const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+      // More reads than the whole parse budget, none of them refused...
+      for (let i = 0; i < DUMP_RATE_LIMIT_MAX + 1; i += 1) {
+        await request(app)
+          .get("/api/dump/today")
+          .set("Cookie", cookie)
+          .expect(200);
+      }
+
+      // ...and the budget is still whole: every parse it allows goes through.
+      for (let i = 0; i < DUMP_RATE_LIMIT_MAX; i += 1) {
+        await request(app)
+          .post("/api/dump/parse")
+          .set("Cookie", cookie)
+          .send({ text: `dump number ${String(i)}` })
+          .expect(200);
+      }
+      await request(app)
+        .post("/api/dump/parse")
+        .set("Cookie", cookie)
+        .send({ text: "one too many" })
+        .expect(429);
+
+      // Nor does an exhausted parse budget refuse the read.
+      await request(app)
+        .get("/api/dump/today")
+        .set("Cookie", cookie)
+        .expect(200);
+    });
+
+    it("calls no parser and writes nothing", async () => {
+      await dumpedToday();
+
+      expect(parser.parseBrainDump).not.toHaveBeenCalled();
+      expect(db.taskCreate).not.toHaveBeenCalled();
+      expect(db.taskCreateMany).not.toHaveBeenCalled();
+      expect(db.taskCreateManyAndReturn).not.toHaveBeenCalled();
     });
   });
 

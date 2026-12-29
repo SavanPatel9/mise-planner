@@ -1,4 +1,5 @@
-// The brain-dump parse endpoint: text in, candidate tasks out, nothing saved.
+// The brain-dump endpoints: the parse (text in, candidate tasks out, nothing
+// saved) and one read, whether a dump has been saved today.
 // Same three steps per handler as `routes/settings.ts` — read the validated
 // input through the validator that parsed it, call the service with the
 // session's user id, shape the response — and nothing else: no query of its
@@ -13,7 +14,7 @@
 // Mounted below the `requireAuth` line in `app.ts`, so `userIdOf` always has a
 // session user to report — which is also the only place the user id comes from,
 // both for the settings read and for the rate-limit bucket.
-import type { ParseDumpResponse } from "@mise/shared";
+import type { DumpTodayResponse, ParseDumpResponse } from "@mise/shared";
 import { Router } from "express";
 
 import { userIdOf } from "../auth/requireAuth.js";
@@ -24,6 +25,7 @@ import {
 import { validate } from "../middleware/validate.js";
 import { parseBrainDump } from "../services/claudeParser.js";
 import { getSettings } from "../services/settings.js";
+import { hasDumpedToday } from "../services/tasks.js";
 import { resolvableZoneOrDefault } from "../timezone.js";
 import { parseDumpSchema } from "./dump.schema.js";
 
@@ -87,6 +89,16 @@ export function createDumpRouter(overrides: RateLimitOptions = {}): Router {
     // Nothing is written here: these rows are the preview the user edits, and
     // the bulk-create route is what persists the ones they keep.
     const body: ParseDumpResponse = { tasks };
+    res.json(body);
+  });
+
+  // No `limitParses` here, on purpose: this is a cheap read the shell issues
+  // on every load, and spending the parse budget on it would lock the user out
+  // of parsing by reloading. The general `/api` limiter in `app.ts` meters it.
+  router.get("/today", async (req, res) => {
+    const body: DumpTodayResponse = {
+      dumpedToday: await hasDumpedToday(userIdOf(req)),
+    };
     res.json(body);
   });
 

@@ -1,6 +1,7 @@
-// The brain-dump endpoint, behind the one fetch boundary: callers go through
-// this function rather than naming the path themselves.
+// The brain-dump endpoints, behind the one fetch boundary: callers go through
+// these functions rather than naming the paths themselves.
 import type {
+  DumpTodayResponse,
   ParsedTask,
   ParseDumpInput,
   ParseDumpResponse,
@@ -28,4 +29,14 @@ export async function parseDump(input: ParseDumpInput): Promise<ParsedTask[]> {
   });
 
   return body.tasks;
+}
+
+/**
+ * `GET /api/dump/today` — whether a brain-dump has been saved in the user's
+ * local day, as the server measures it. Unwrapped like `parseDump`.
+ */
+export async function getDumpedToday(): Promise<boolean> {
+  const body = await apiFetch<DumpTodayResponse>("/dump/today");
+
+  return body.dumpedToday;
 }

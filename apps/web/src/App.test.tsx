@@ -22,6 +22,7 @@ const TASKS_BULK = "/api/tasks/bulk";
 const SESSIONS = "/api/sessions";
 const ACTIVE_SESSION = "/api/sessions/active";
 const DUMP_PARSE = "/api/dump/parse";
+const DUMP_TODAY = "/api/dump/today";
 const PLAN_TODAY = "/api/plan/today";
 const SUMMARY = "/api/summary";
 
@@ -156,6 +157,9 @@ const DEFAULT_ROUTES: Routes = {
   [SETTINGS]: ok({ timezone: "UTC", timezoneSource: "EXPLICIT" }),
   [TASKS]: ok([]),
   [ACTIVE_SESSION]: noContent,
+  // A dump already saved today, so the shell opens on the task list as these
+  // tests assume; the opening-view tests route it themselves.
+  [DUMP_TODAY]: ok({ dumpedToday: true }),
 };
 
 /** A request that never reaches the server: what `fetch` itself rejects with. */
@@ -216,6 +220,9 @@ function expectStillSignedIn(): void {
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
   window.history.replaceState(null, "", "/");
+  // The shell remembers a picked view here for the day; jsdom keeps it across
+  // tests in a file, so one test's navigation would decide the next's opening.
+  window.sessionStorage.clear();
 });
 
 afterEach(() => {
@@ -1206,6 +1213,11 @@ describe("App shell navigation", () => {
         body: JSON.stringify({ timezone: browserZone }),
       }),
     );
+    // The task list's own spinner is a second status region until it loads,
+    // as `renderShell` notes; the one meant below is the shell's.
+    expect(
+      await screen.findByRole("heading", { name: /to do/i }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
   });
 
@@ -1241,5 +1253,268 @@ describe("App mid-session expiry", () => {
     expect(await signInLink()).toBeInTheDocument();
     // An expired cookie is not a failed sign-in attempt: no warning copy.
     expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+});
+
+describe("App opening view", () => {
+  const main = () => screen.getByRole("main");
+  const nav = (name: string) => screen.getByRole("button", { name });
+  const dumpBox = () => screen.findByRole("textbox", { name: "Brain dump" });
+  const taskList = () => screen.findByRole("heading", { name: /to do/i });
+  const queryTaskList = () => screen.queryByRole("heading", { name: /to do/i });
+
+  /** Signs in and waits for the shell only: what `main` then holds is the test. */
+  async function renderShell(strict = false): Promise<() => void> {
+    const { unmount } = render(
+      strict ? (
+        <StrictMode>
+          <App />
+        </StrictMode>
+      ) : (
+        <App />
+      ),
+    );
+    expect(
+      await screen.findByText("Chef · chef@example.com"),
+    ).toBeInTheDocument();
+
+    return unmount;
+  }
+
+  /**
+   * Captures the shell's cap timer instead of waiting it out or faking the
+   * clock: every other timer (testing-library's own polling included) runs for
+   * real, and the test fires the cap when it means to.
+   */
+  function holdCap(): { fire: () => void } {
+    const realSetTimeout = window.setTimeout.bind(window);
+    let capped: (() => void) | null = null;
+
+    vi.spyOn(window, "setTimeout").mockImplementation(((
+      handler: () => void,
+      ms?: number,
+    ) => {
+      if (ms === 2000) {
+        capped = handler;
+
+        return 0;
+      }
+
+      return realSetTimeout(handler, ms);
+    }) as typeof window.setTimeout);
+
+    return {
+      fire: () => {
+        expect(capped, "the shell never started its cap timer").not.toBeNull();
+        act(() => {
+          capped?.();
+        });
+      },
+    };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("opens on Capture when no dump is saved today, never showing Today first", async () => {
+    const read = deferred();
+    route({ [ME]: ok(USER), [DUMP_TODAY]: () => read.promise });
+    await renderShell();
+
+    // Undecided: a loading state in `main`, no view marked current, and the
+    // task list neither rendered nor read.
+    expect(main()).toHaveAccessibleName("Loading");
+    expect(within(main()).getByRole("status")).toHaveTextContent("Loading…");
+    expect(queryTaskList()).not.toBeInTheDocument();
+    for (const name of ["Capture", "Plan", "Today", "Settings"]) {
+      expect(nav(name)).not.toHaveAttribute("aria-current");
+    }
+
+    await act(async () => {
+      read.resolve(jsonResponse(200, { dumpedToday: false }));
+      await read.promise;
+    });
+
+    expect(await dumpBox()).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Capture");
+    expect(nav("Capture")).toHaveAttribute("aria-current", "page");
+    expect(queryTaskList()).not.toBeInTheDocument();
+    expect(callsTo(TASKS)).toHaveLength(0);
+    // The shell's own decision, not a view change: focus stays where it was.
+    expect(main()).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+  });
+
+  it("opens on Today when a dump is already saved", async () => {
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: true }) });
+    await renderShell();
+
+    expect(await taskList()).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Today");
+    expect(nav("Today")).toHaveAttribute("aria-current", "page");
+    expect(main()).not.toHaveFocus();
+  });
+
+  it("leaves focus alone on a Capture opening under StrictMode's double mount", async () => {
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: false }) });
+    await renderShell(true);
+
+    expect(await dumpBox()).toBeInTheDocument();
+    expect(main()).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+  });
+
+  it.each([
+    ["answers 500", json(500, { error: "Internal Server Error" })],
+    ["never reaches the server", offline],
+  ])("falls back to Today when the read %s", async (_label, handler) => {
+    route({ [ME]: ok(USER), [DUMP_TODAY]: handler });
+    await renderShell();
+
+    expect(await taskList()).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Today");
+    // Quiet: the shell's status region has nothing to say about it.
+    expect(screen.queryByText(/couldn/i)).not.toBeInTheDocument();
+  });
+
+  it("opens on Today when the read hangs past the cap, and ignores a late answer", async () => {
+    const cap = holdCap();
+    const read = deferred();
+    route({ [ME]: ok(USER), [DUMP_TODAY]: () => read.promise });
+    await renderShell();
+
+    expect(main()).toHaveAccessibleName("Loading");
+
+    cap.fire();
+
+    expect(main()).toHaveAccessibleName("Today");
+    expect(await taskList()).toBeInTheDocument();
+    expect(main()).not.toHaveFocus();
+
+    await act(async () => {
+      read.resolve(jsonResponse(200, { dumpedToday: false }));
+      await read.promise;
+    });
+    // Give the late answer every chance to land before saying it did nothing.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    expect(main()).toHaveAccessibleName("Today");
+    expect(
+      screen.queryByRole("textbox", { name: "Brain dump" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("keeps the view the user picked before the read answered", async () => {
+    const cap = holdCap();
+    const read = deferred();
+    route({ [ME]: ok(USER), [DUMP_TODAY]: () => read.promise });
+    await renderShell();
+
+    fireEvent.click(nav("Settings"));
+
+    expect(main()).toHaveAccessibleName("Settings");
+    // A pick is a view change like any other, even as the first view shown.
+    expect(main()).toHaveFocus();
+
+    await act(async () => {
+      read.resolve(jsonResponse(200, { dumpedToday: false }));
+      await read.promise;
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    cap.fire();
+
+    expect(main()).toHaveAccessibleName("Settings");
+    expect(nav("Settings")).toHaveAttribute("aria-current", "page");
+    expect(
+      screen.queryByRole("textbox", { name: "Brain dump" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("stops redirecting for the day once the user leaves Capture, and starts again the next day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 11, 29, 9, 0, 0));
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: false }) });
+
+    const unmountFirst = await renderShell();
+    expect(await dumpBox()).toBeInTheDocument();
+
+    fireEvent.click(nav("Plan"));
+    expect(main()).toHaveAccessibleName("Plan");
+    unmountFirst();
+
+    // A reload the same day: still no dump saved, but the skip stands — and
+    // the task list is there at once, with no read to wait on.
+    const unmountSecond = await renderShell();
+    expect(main()).toHaveAccessibleName("Today");
+    expect(await taskList()).toBeInTheDocument();
+    expect(callsTo(DUMP_TODAY)).toHaveLength(1);
+    unmountSecond();
+
+    vi.setSystemTime(new Date(2026, 11, 30, 9, 0, 0));
+    await renderShell();
+    expect(await dumpBox()).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Capture");
+    expect(callsTo(DUMP_TODAY)).toHaveLength(2);
+  });
+
+  it("remembers the skip with a day-only key and no personal data", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 0, 5, 9, 0, 0));
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: false }) });
+    await renderShell();
+    expect(await dumpBox()).toBeInTheDocument();
+    expect(window.sessionStorage).toHaveLength(0);
+
+    fireEvent.click(nav("Today"));
+
+    expect(window.sessionStorage).toHaveLength(1);
+    expect(window.sessionStorage.getItem("mise:view-chosen:2026-01-05")).toBe(
+      "1",
+    );
+  });
+
+  it("still opens per the read, and still navigates, when sessionStorage throws", async () => {
+    const blocked = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(blocked);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(blocked);
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: false }) });
+    await renderShell();
+
+    expect(await dumpBox()).toBeInTheDocument();
+
+    fireEvent.click(nav("Today"));
+
+    expect(main()).toHaveAccessibleName("Today");
+    expect(await taskList()).toBeInTheDocument();
+  });
+
+  it("works when the sessionStorage getter itself throws", async () => {
+    vi.spyOn(window, "sessionStorage", "get").mockImplementation(() => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    });
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: true }) });
+    await renderShell();
+
+    expect(await taskList()).toBeInTheDocument();
+    fireEvent.click(nav("Capture"));
+    expect(await dumpBox()).toBeInTheDocument();
+  });
+
+  it("leaves Capture one click away after opening on Today", async () => {
+    route({ [ME]: ok(USER), [DUMP_TODAY]: ok({ dumpedToday: true }) });
+    await renderShell();
+    expect(await taskList()).toBeInTheDocument();
+
+    fireEvent.click(nav("Capture"));
+
+    expect(await dumpBox()).toBeInTheDocument();
   });
 });

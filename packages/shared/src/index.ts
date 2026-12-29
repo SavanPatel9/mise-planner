@@ -3,6 +3,7 @@
 // here would have to exist in `dist/` to survive the import.
 export type { AuthErrorFlag, MeResponse } from "./auth.js";
 export type {
+  DumpTodayResponse,
   ParseDumpInput,
   ParseDumpResponse,
   ParsedTask,

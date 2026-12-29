@@ -46,3 +46,13 @@ export interface ParseDumpInput {
 export interface ParseDumpResponse {
   tasks: ParsedTask[];
 }
+
+/**
+ * Body of `GET /api/dump/today`: whether this user has saved a brain-dump in
+ * their own local day (the stored zone's, not the browser's). It is what the
+ * shell opens on — Capture when `false`. An object root for the same reason as
+ * `ParseDumpResponse`.
+ */
+export interface DumpTodayResponse {
+  dumpedToday: boolean;
+}

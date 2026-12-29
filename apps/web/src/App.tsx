@@ -1,6 +1,7 @@
 import type { ActiveSessionDto, MeResponse } from "@mise/shared";
 import { useEffect, useRef, useState } from "react";
 
+import { getDumpedToday } from "./api/dump";
 import { getActiveSession } from "./api/sessions";
 import { AuthProvider } from "./auth/AuthProvider";
 import { useAuth } from "./auth/authContext";
@@ -91,6 +92,46 @@ const EMPTY_DUMP_STATE: DumpState = {
   rowErrors: {},
 };
 
+/**
+ * How long the shell waits for the dumped-today read before opening on the
+ * task list anyway: long enough for an ordinary round trip, short enough that
+ * a hung request never reads as a blank app.
+ */
+const OPENING_READ_CAP_MS = 2000;
+
+/**
+ * Where "the user already picked a view today" is remembered, so a reload does
+ * not send them back to Capture after they skipped it. `sessionStorage`, keyed
+ * by the browser's own calendar day, and nothing else: the key is
+ * `mise:view-chosen:YYYY-MM-DD` and the value is `"1"`.
+ */
+function viewChosenKey(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+
+  return `mise:view-chosen:${String(now.getFullYear())}-${month}-${day}`;
+}
+
+// Both wrapped whole, the `window.sessionStorage` read included: the getter
+// itself throws where storage is blocked, and a shell that cannot remember a
+// skip is still a working shell.
+function hasChosenViewToday(): boolean {
+  try {
+    return window.sessionStorage.getItem(viewChosenKey()) !== null;
+  } catch {
+    return false;
+  }
+}
+
+function rememberViewChosenToday(): void {
+  try {
+    window.sessionStorage.setItem(viewChosenKey(), "1");
+  } catch {
+    // Nothing to do: the cost is one more redirect to Capture on a reload.
+  }
+}
+
 const NAV_BUTTON_CLASSES =
   "rounded-md border px-3 py-1.5 text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
 /** The current view is named by `aria-current`; this is the matching styling. */
@@ -106,7 +147,16 @@ function AppShell({
 }) {
   const [signOutFailed, setSignOutFailed] = useState(false);
   const [signOutPending, setSignOutPending] = useState(false);
-  const [view, setView] = useState<View>("today");
+  // `null` until the shell knows where to open: Capture on a day with no dump
+  // saved yet, the task list otherwise. Held as "no view" rather than started
+  // on one, so the list is never rendered and then swapped out. A user who
+  // already picked a view today (see `viewChosenKey`) skips the question.
+  const [view, setView] = useState<View | null>(() =>
+    hasChosenViewToday() ? "today" : null,
+  );
+  // Whether the user has picked a view on this mount, for the focus effect
+  // below: the shell's own opening decision must not move focus, a pick must.
+  const userChoseView = useRef(false);
   // The open session lives here rather than in `Focus`: the nav dot needs it
   // while that screen is unmounted, and `Focus` takes it as its initial data
   // so arriving there costs no second read. Kept in step by `Focus` itself —
@@ -135,10 +185,52 @@ function AppShell({
     const previous = shownView.current;
     shownView.current = view;
 
-    if (previous !== null && previous !== view) {
+    // The first view shown is the shell's own opening decision and leaves
+    // focus where it was — unless the user picked it themselves before that
+    // decision arrived, which is a view change like any other.
+    if (previous !== view && (previous !== null || userChoseView.current)) {
       mainRef.current?.focus();
     }
   }, [view]);
+
+  useEffect(() => {
+    if (hasChosenViewToday()) {
+      return;
+    }
+
+    let active = true;
+    // Only ever fills in a view that is still undecided, which is the whole
+    // precedence rule: a pick made while the read was in flight stands, and
+    // of the answer, the failure and the cap, the first to arrive wins — a
+    // late answer finds the view set and changes nothing.
+    const open = (opening: View) => {
+      if (active) {
+        setView((current) => current ?? opening);
+      }
+    };
+
+    const cap = window.setTimeout(() => {
+      open("today");
+    }, OPENING_READ_CAP_MS);
+
+    void getDumpedToday()
+      .then((dumpedToday) => {
+        open(dumpedToday ? "today" : "capture");
+      })
+      // Quiet on purpose: the task list is where the shell always used to
+      // open, and the screens report their own failures.
+      .catch(() => {
+        open("today");
+      })
+      .finally(() => {
+        window.clearTimeout(cap);
+      });
+
+    return () => {
+      active = false;
+      window.clearTimeout(cap);
+    };
+  }, []);
 
   useEffect(() => {
     // A forced callback can land a signed-in user here with `?authError=`
@@ -182,6 +274,14 @@ function AppShell({
     });
   };
 
+  const handleNavigate = (next: View) => {
+    userChoseView.current = true;
+    // Any pick counts as skipping the morning redirect for the day, Capture
+    // included: after it, a reload opens on the task list as it always did.
+    rememberViewChosenToday();
+    setView(next);
+  };
+
   const handleDumpSaved = () => {
     // The draft is spent either way: a save that lands is the one thing besides
     // the user's own editing that clears it, on or off the capture screen.
@@ -221,7 +321,7 @@ function AppShell({
                 key={item}
                 type="button"
                 onClick={() => {
-                  setView(item);
+                  handleNavigate(item);
                 }}
                 aria-current={view === item ? "page" : undefined}
                 className={
@@ -274,9 +374,20 @@ function AppShell({
       <main
         ref={mainRef}
         tabIndex={-1}
-        aria-label={VIEW_LABELS[view]}
+        aria-label={view === null ? "Loading" : VIEW_LABELS[view]}
         className="px-6 py-10"
       >
+        {/* Only while the opening view is undecided, which the cap above
+            bounds; the nav is live throughout and any pick ends it. */}
+        {view === null ? (
+          <div role="status" className="flex items-center gap-3">
+            <span
+              aria-hidden="true"
+              className="size-5 animate-spin rounded-full border-2 border-slate-300 border-t-slate-700 motion-reduce:animate-none"
+            />
+            <span className="sr-only">Loading…</span>
+          </div>
+        ) : null}
         {view === "capture" ? (
           <Dump
             state={dumpState}
