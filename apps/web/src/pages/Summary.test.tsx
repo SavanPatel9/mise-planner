@@ -154,6 +154,8 @@ function summary(overrides: Partial<DaySummaryDto> = {}): DaySummaryDto {
     tasks: [task()],
     totals: { planned: 60, actual: 45, unplanned: 0 },
     counts: { completed: 0, deferred: 0 },
+    narrative: null,
+    narrativeUpdatedAt: null,
     ...overrides,
   };
 }
@@ -164,6 +166,8 @@ const emptyDay = (date = TODAY): DaySummaryDto => ({
   tasks: [],
   totals: { planned: 0, actual: 0, unplanned: 0 },
   counts: { completed: 0, deferred: 0 },
+  narrative: null,
+  narrativeUpdatedAt: null,
 });
 
 /** The `?date=` of every summary request this test issued, in order. */

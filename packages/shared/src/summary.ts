@@ -55,6 +55,12 @@ export interface DaySummaryTaskDto {
  * An empty day — nothing planned, nothing worked — is a valid summary, not a
  * missing one: `tasks` is `[]`, every total and count is `0`. Callers never
  * see a 404 for a day with no activity.
+ *
+ * `narrative` is the written account of the day, when one has been asked for
+ * (`POST /api/summary/narrative`): plain text, never markup, stored rather
+ * than derived, so it describes the day as the numbers stood when it was
+ * written and does not move when they do. `narrativeUpdatedAt` is the ISO
+ * instant it was last written. Both are `null` together until the first one.
  */
 export interface DaySummaryDto {
   date: string;
@@ -68,4 +74,21 @@ export interface DaySummaryDto {
     completed: number;
     deferred: number;
   };
+  narrative: string | null;
+  narrativeUpdatedAt: string | null;
+}
+
+/** Body of `POST /api/summary/narrative`: the day to write up, `YYYY-MM-DD`. */
+export interface WriteDayNarrativeInput {
+  date: string;
+}
+
+/**
+ * What `POST /api/summary/narrative` answers with: the text just stored for
+ * the day and the instant it was stored — the same two values the next
+ * `GET /api/summary` for that day carries.
+ */
+export interface DayNarrativeResponse {
+  narrative: string;
+  narrativeUpdatedAt: string;
 }

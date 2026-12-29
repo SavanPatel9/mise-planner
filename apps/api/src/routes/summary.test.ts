@@ -19,6 +19,8 @@ const db = vi.hoisted(() => ({
   segmentFindMany: vi.fn(),
   sessionTaskFindMany: vi.fn(),
   taskCount: vi.fn(),
+  daySummaryFindUnique: vi.fn(),
+  daySummaryUpsert: vi.fn(),
   claimDay: vi.fn(),
   transaction: vi.fn(),
 }));
@@ -30,13 +32,33 @@ vi.mock("@mise/db", () => ({
     sessionSegment: { findMany: db.segmentFindMany },
     sessionTask: { findMany: db.sessionTaskFindMany },
     task: { count: db.taskCount },
+    daySummary: {
+      findUnique: db.daySummaryFindUnique,
+      upsert: db.daySummaryUpsert,
+    },
     $transaction: db.transaction,
   },
 }));
 
+// The narrator is a double, never the real SDK, as the parser is in
+// `routes/dump.test.ts`: this file is about what the route does with the
+// service's outcome (`services/dayNarrative.test.ts` owns the Claude call).
+const narrator = vi.hoisted(() => ({ writeDayNarrative: vi.fn() }));
+
+vi.mock("../services/dayNarrative.js", () => ({
+  writeDayNarrative: narrator.writeDayNarrative,
+}));
+
+import { STATUS_CODES } from "node:http";
+
 import { createApp } from "../app.js";
 import { configurePassport } from "../auth/passport.js";
 import { SESSION_COOKIE_NAME } from "../auth/session.js";
+import { AppError } from "../errors.js";
+import {
+  NARRATIVE_RATE_LIMIT_MAX,
+  NARRATIVE_RATE_LIMIT_WINDOW_MS,
+} from "./summary.js";
 
 const USER_A_ID = "user-cuid-m7t1-a";
 const USER_B_ID = "user-cuid-m7t1-b";
@@ -236,6 +258,71 @@ function taskCountDouble(args: { where: { userId: string } }): Promise<number> {
   return Promise.resolve(deferredCounts[args.where.userId] ?? 0);
 }
 
+/** A row of the fake `DaySummary` table. */
+interface NarrativeRow {
+  userId: string;
+  date: string; // YYYY-MM-DD
+  narrative: string;
+  updatedAt: Date;
+}
+
+let narratives: NarrativeRow[] = [];
+
+interface NarrativeKey {
+  where: { userId_date: { userId: string; date: Date } };
+}
+
+function narrativeRowFor(args: NarrativeKey): NarrativeRow | undefined {
+  const { userId, date } = args.where.userId_date;
+
+  return narratives.find(
+    (row) => row.userId === userId && row.date === toDayKey(date),
+  );
+}
+
+/** `daySummary.findUnique`: applies the statement's own composite key. */
+function daySummaryFindUniqueDouble(
+  args: NarrativeKey,
+): Promise<{ narrative: string; updatedAt: Date } | null> {
+  const row = narrativeRowFor(args);
+
+  return Promise.resolve(
+    row === undefined
+      ? null
+      : { narrative: row.narrative, updatedAt: row.updatedAt },
+  );
+}
+
+/**
+ * `daySummary.upsert`: creates or replaces by the composite key, stamping
+ * `updatedAt` from the clock the way `@updatedAt` does.
+ */
+function daySummaryUpsertDouble(
+  args: NarrativeKey & {
+    create: { userId: string; date: Date; narrative: string };
+    update: { narrative: string };
+  },
+): Promise<{ narrative: string; updatedAt: Date }> {
+  const existing = narrativeRowFor(args);
+  const updatedAt = new Date();
+
+  if (existing === undefined) {
+    narratives.push({
+      userId: args.create.userId,
+      date: toDayKey(args.create.date),
+      narrative: args.create.narrative,
+      updatedAt,
+    });
+
+    return Promise.resolve({ narrative: args.create.narrative, updatedAt });
+  }
+
+  existing.narrative = args.update.narrative;
+  existing.updatedAt = updatedAt;
+
+  return Promise.resolve({ narrative: existing.narrative, updatedAt });
+}
+
 /** Set while a Google strategy double is installed; see `afterEach`. */
 let stubInstalled = false;
 
@@ -323,6 +410,47 @@ function expectNoSummaryStatement(): void {
   expect(calls.taskCount).toHaveLength(0);
 }
 
+// Distinctive, so a leak into a log line is unambiguous.
+const NARRATIVE_TEXT = "You planned one thing. narrative-sentinel-2c8e";
+const TITLE_SENTINEL = "Chop onions title-sentinel-5a1d";
+const NOTE_SENTINEL = "diced note-sentinel-7f3b";
+
+/** Noon in Chicago on the 8th: "today" for user A is `TODAY`. */
+const TODAY = "2026-12-08";
+const NOON_CHICAGO = new Date("2026-12-08T18:00:00.000Z");
+
+/** Gives user A a planned, worked, reported-on task on `date`. */
+function seedBusyDay(date = TODAY, userId = USER_A_ID): void {
+  planBlocks.push({
+    userId,
+    date,
+    taskId: "task-a-planned",
+    title: TITLE_SENTINEL,
+    scheduledStart: new Date(`${date}T15:00:00.000Z`),
+    scheduledEnd: new Date(`${date}T15:30:00.000Z`),
+  });
+  segments.push({
+    userId,
+    taskId: "task-a-planned",
+    title: TITLE_SENTINEL,
+    startedAt: new Date(`${date}T15:00:00.000Z`),
+    endedAt: new Date(`${date}T15:30:00.000Z`),
+  });
+  sessionTasks.push({
+    userId,
+    taskId: "task-a-planned",
+    title: TITLE_SENTINEL,
+    outcome: "DONE",
+    note: NOTE_SENTINEL,
+    sessionEndedAt: new Date(`${date}T15:30:00.000Z`),
+  });
+}
+
+function atNoonChicago(): void {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(NOON_CHICAGO);
+}
+
 describe("the summary router", () => {
   beforeEach(() => {
     vi.stubEnv("SESSION_SECRET", "test-session-secret");
@@ -342,6 +470,7 @@ describe("the summary router", () => {
     segments = [];
     sessionTasks = [];
     deferredCounts = {};
+    narratives = [];
     calls.dailyPlan.length = 0;
     calls.segment.length = 0;
     calls.sessionTask.length = 0;
@@ -353,8 +482,11 @@ describe("the summary router", () => {
       db.segmentFindMany,
       db.sessionTaskFindMany,
       db.taskCount,
+      db.daySummaryFindUnique,
+      db.daySummaryUpsert,
       db.claimDay,
       db.transaction,
+      narrator.writeDayNarrative,
     ]) {
       spy.mockReset();
     }
@@ -364,6 +496,9 @@ describe("the summary router", () => {
     db.segmentFindMany.mockImplementation(segmentFindManyDouble);
     db.sessionTaskFindMany.mockImplementation(sessionTaskFindManyDouble);
     db.taskCount.mockImplementation(taskCountDouble);
+    db.daySummaryFindUnique.mockImplementation(daySummaryFindUniqueDouble);
+    db.daySummaryUpsert.mockImplementation(daySummaryUpsertDouble);
+    narrator.writeDayNarrative.mockResolvedValue(NARRATIVE_TEXT);
     // Today's rollover is already done, so it claims nothing and defers
     // nothing — the state every test here is set up for.
     db.claimDay.mockResolvedValue({ count: 0 });
@@ -402,6 +537,8 @@ describe("the summary router", () => {
         tasks: [],
         totals: { planned: 0, actual: 0, unplanned: 0 },
         counts: { completed: 0, deferred: 0 },
+        narrative: null,
+        narrativeUpdatedAt: null,
       });
     });
 
@@ -418,6 +555,8 @@ describe("the summary router", () => {
         tasks: [],
         totals: { planned: 0, actual: 0, unplanned: 0 },
         counts: { completed: 0, deferred: 0 },
+        narrative: null,
+        narrativeUpdatedAt: null,
       });
     });
   });
@@ -555,6 +694,8 @@ describe("the summary router", () => {
         tasks: [],
         totals: { planned: 0, actual: 0, unplanned: 0 },
         counts: { completed: 0, deferred: 0 },
+        narrative: null,
+        narrativeUpdatedAt: null,
       });
       // Every statement the request issued carried user B's id alone.
       expect(
@@ -613,6 +754,620 @@ describe("the summary router", () => {
       expect(response.status).toBe(401);
       expect(response.body).toEqual({ error: "Unauthorized" });
       expectNoSummaryStatement();
+    });
+  });
+
+  describe("the stored narrative on GET", () => {
+    it("is null, with a null timestamp, when the day has no row", async () => {
+      const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+      const response = await request(app)
+        .get(`/api/summary?date=${TODAY}`)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect(response.body.narrative).toBeNull();
+      expect(response.body.narrativeUpdatedAt).toBeNull();
+    });
+
+    it("returns the stored text and when it was written", async () => {
+      narratives = [
+        {
+          userId: USER_A_ID,
+          date: TODAY,
+          narrative: "You planned one thing.",
+          updatedAt: new Date("2026-12-08T23:10:00.000Z"),
+        },
+      ];
+      const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+      const response = await request(app)
+        .get(`/api/summary?date=${TODAY}`)
+        .set("Cookie", cookie);
+
+      expect(response.body.narrative).toBe("You planned one thing.");
+      expect(response.body.narrativeUpdatedAt).toBe("2026-12-08T23:10:00.000Z");
+    });
+
+    it("does not return another day's narrative", async () => {
+      narratives = [
+        {
+          userId: USER_A_ID,
+          date: "2026-12-07",
+          narrative: "Yesterday's account.",
+          updatedAt: new Date("2026-12-07T23:10:00.000Z"),
+        },
+      ];
+      const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+      const response = await request(app)
+        .get(`/api/summary?date=${TODAY}`)
+        .set("Cookie", cookie);
+
+      expect(response.body.narrative).toBeNull();
+    });
+
+    it("never returns another user's row, and reads by the session's own id", async () => {
+      narratives = [
+        {
+          userId: USER_A_ID,
+          date: TODAY,
+          narrative: "User A's account.",
+          updatedAt: new Date("2026-12-08T23:10:00.000Z"),
+        },
+      ];
+      const { app, cookie } = await signedInApp(SESSION_USER_B);
+
+      const response = await request(app)
+        .get(`/api/summary?date=${TODAY}`)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect(response.body.narrative).toBeNull();
+      expect(response.body.narrativeUpdatedAt).toBeNull();
+      expect(db.daySummaryFindUnique).toHaveBeenCalledTimes(1);
+      expect(db.daySummaryFindUnique.mock.calls[0]?.[0]).toMatchObject({
+        where: { userId_date: { userId: USER_B_ID } },
+      });
+    });
+
+    it("writes nothing and calls no narrator", async () => {
+      seedBusyDay();
+      const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+      await request(app)
+        .get(`/api/summary?date=${TODAY}`)
+        .set("Cookie", cookie)
+        .expect(200);
+
+      expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+      expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("POST /narrative", () => {
+    describe("the happy path", () => {
+      it("narrates the day's summary once, stores the text and returns it", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        deferredCounts = { [USER_A_ID]: 2 };
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+
+        expect(response.status).toBe(200);
+        expect(response.headers["content-type"]).toMatch(/application\/json/);
+        expect(response.body).toEqual({
+          narrative: NARRATIVE_TEXT,
+          narrativeUpdatedAt: NOON_CHICAGO.toISOString(),
+        });
+
+        // One call, and its only input is the existing summary data.
+        expect(narrator.writeDayNarrative).toHaveBeenCalledTimes(1);
+        expect(narrator.writeDayNarrative.mock.calls[0]).toEqual([
+          {
+            date: TODAY,
+            tasks: [
+              {
+                taskId: "task-a-planned",
+                title: TITLE_SENTINEL,
+                plannedMin: 30,
+                actualMin: 30,
+                outcome: "DONE",
+                note: NOTE_SENTINEL,
+              },
+            ],
+            totals: { planned: 30, actual: 30, unplanned: 0 },
+            counts: { completed: 1, deferred: 2 },
+          },
+        ]);
+
+        expect(narratives).toEqual([
+          {
+            userId: USER_A_ID,
+            date: TODAY,
+            narrative: NARRATIVE_TEXT,
+            updatedAt: NOON_CHICAGO,
+          },
+        ]);
+      });
+
+      it("is what the next GET for that day returns", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const written = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+        const read = await request(app)
+          .get(`/api/summary?date=${TODAY}`)
+          .set("Cookie", cookie);
+
+        expect(read.body.narrative).toBe(written.body.narrative);
+        expect(read.body.narrativeUpdatedAt).toBe(
+          written.body.narrativeUpdatedAt,
+        );
+      });
+
+      it("replaces the text and moves the timestamp when asked again", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const first = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+
+        vi.setSystemTime(new Date(NOON_CHICAGO.getTime() + 60_000));
+        narrator.writeDayNarrative.mockResolvedValue("A second account.");
+        const second = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+
+        expect(second.status).toBe(200);
+        expect(second.body.narrative).toBe("A second account.");
+        expect(
+          Date.parse(second.body.narrativeUpdatedAt as string),
+        ).toBeGreaterThan(Date.parse(first.body.narrativeUpdatedAt as string));
+        // Replaced in place: still one row for the day.
+        expect(narratives).toHaveLength(1);
+        expect(narratives[0]?.narrative).toBe("A second account.");
+      });
+
+      it("writes up a past day", async () => {
+        atNoonChicago();
+        seedBusyDay("2026-12-01");
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: "2026-12-01" });
+
+        expect(response.status).toBe(200);
+        expect(narratives[0]?.date).toBe("2026-12-01");
+      });
+
+      it("carries the session's user on every statement, the upsert included", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(200);
+
+        expect(calls.dailyPlan[0]?.where.userId_date.userId).toBe(USER_A_ID);
+        expect(calls.segment[0]?.where.session.userId).toBe(USER_A_ID);
+        expect(calls.sessionTask[0]?.where.session.userId).toBe(USER_A_ID);
+        expect(calls.taskCount[0]?.where.userId).toBe(USER_A_ID);
+        expect(db.daySummaryUpsert).toHaveBeenCalledTimes(1);
+        expect(db.daySummaryUpsert.mock.calls[0]?.[0]).toMatchObject({
+          where: { userId_date: { userId: USER_A_ID } },
+          create: { userId: USER_A_ID },
+        });
+        expect(JSON.stringify(db.daySummaryUpsert.mock.calls)).not.toContain(
+          USER_B_ID,
+        );
+      });
+
+      it("keeps one user's write-up out of another user's day", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        // Noon UTC is the 8th in both Chicago and Tokyo.
+        vi.setSystemTime(new Date("2026-12-08T12:00:00.000Z"));
+        seedBusyDay();
+        const app = buildApp();
+        const cookieA = await signInAs(app, SESSION_USER_A);
+        const cookieB = await signInAs(app, SESSION_USER_B);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookieA)
+          .send({ date: TODAY })
+          .expect(200);
+
+        const read = await request(app)
+          .get(`/api/summary?date=${TODAY}`)
+          .set("Cookie", cookieB);
+        expect(read.body.narrative).toBeNull();
+
+        // And B's own day is empty, so B cannot write one from A's tasks.
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookieB)
+          .send({ date: TODAY })
+          .expect(409);
+      });
+    });
+
+    describe("a day after today", () => {
+      it("is a 400 in the validator's shape, with no Claude call and nothing stored", async () => {
+        atNoonChicago();
+        seedBusyDay("2026-12-09");
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: "2026-12-09" });
+
+        expect(response.status).toBe(400);
+        expect(response.body).toEqual({
+          error: "Validation failed",
+          fields: { date: "Must be today or a past day" },
+        });
+        expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+        expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+        expectNoSummaryStatement();
+      });
+
+      it("is measured in the stored zone, not in UTC", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        // 23:00 on the 8th in Chicago; already the 9th in UTC.
+        vi.setSystemTime(new Date("2026-12-09T05:00:00.000Z"));
+        seedBusyDay("2026-12-09");
+        seedBusyDay(TODAY);
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: "2026-12-09" })
+          .expect(400);
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(200);
+      });
+    });
+
+    describe("an empty day", () => {
+      it("is a 409 with no Claude call and nothing stored", async () => {
+        atNoonChicago();
+        deferredCounts = { [USER_A_ID]: 4 };
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+
+        expect(response.status).toBe(409);
+        expect(response.body).toEqual({
+          error: "There's nothing on that day to write up.",
+        });
+        expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+        expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+      });
+    });
+
+    describe("validation", () => {
+      it.each([
+        { label: "no body at all", body: undefined },
+        { label: "an empty object", body: {} },
+        { label: "a non-ISO word", body: { date: "today" } },
+        { label: "an impossible calendar date", body: { date: "2026-13-40" } },
+        {
+          label: "a full timestamp",
+          body: { date: "2026-12-08T00:00:00.000Z" },
+        },
+        { label: "a number", body: { date: 20261208 } },
+        { label: "a null date", body: { date: null } },
+      ])("refuses $label with a 400 and no statement", async ({ body }) => {
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const pending = request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie);
+        const response = await (body === undefined
+          ? pending
+          : pending.send(body));
+
+        expect(response.status).toBe(400);
+        expect(response.body.error).toBe("Validation failed");
+        expectNoSummaryStatement();
+        expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+        expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+      });
+
+      it("refuses an unknown key, naming it, even beside a valid date", async () => {
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        const response = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY, userId: USER_B_ID });
+
+        expect(response.status).toBe(400);
+        expect(response.body.error).toBe("Validation failed");
+        expect(response.body.fields).toHaveProperty("userId");
+        expectNoSummaryStatement();
+        expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+      });
+    });
+
+    describe("a Claude failure", () => {
+      it.each([
+        { label: "a rate limit", status: 503 },
+        { label: "any other upstream failure", status: 502 },
+      ])(
+        "answers $label as the parse route does and stores nothing",
+        async ({ status }) => {
+          const errorSpy = vi
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          atNoonChicago();
+          seedBusyDay();
+          narrator.writeDayNarrative.mockRejectedValue(
+            new AppError(status, "Could not write up the day. Try again."),
+          );
+          const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+          const response = await request(app)
+            .post("/api/summary/narrative")
+            .set("Cookie", cookie)
+            .send({ date: TODAY });
+
+          expect(response.status).toBe(status);
+          // The house envelope for a 5xx `AppError`: the reason phrase.
+          expect(response.body).toEqual({ error: STATUS_CODES[status] });
+          expect(errorSpy).toHaveBeenCalled();
+          expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+          expect(narratives).toHaveLength(0);
+        },
+      );
+
+      it("leaves a previously stored narrative untouched", async () => {
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        atNoonChicago();
+        seedBusyDay();
+        const before = new Date("2026-12-08T16:00:00.000Z");
+        narratives = [
+          {
+            userId: USER_A_ID,
+            date: TODAY,
+            narrative: "The earlier account.",
+            updatedAt: before,
+          },
+        ];
+        narrator.writeDayNarrative.mockRejectedValue(
+          new AppError(502, "Could not write up the day. Try again."),
+        );
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(502);
+
+        const read = await request(app)
+          .get(`/api/summary?date=${TODAY}`)
+          .set("Cookie", cookie);
+        expect(read.body.narrative).toBe("The earlier account.");
+        expect(read.body.narrativeUpdatedAt).toBe(before.toISOString());
+      });
+    });
+
+    describe("logging", () => {
+      it("logs no title, note or narrative on success or on failure", async () => {
+        const spies = [
+          vi.spyOn(console, "log").mockImplementation(() => {}),
+          vi.spyOn(console, "info").mockImplementation(() => {}),
+          vi.spyOn(console, "warn").mockImplementation(() => {}),
+          vi.spyOn(console, "error").mockImplementation(() => {}),
+          vi.spyOn(console, "debug").mockImplementation(() => {}),
+        ];
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(200);
+        narrator.writeDayNarrative.mockRejectedValue(
+          new AppError(
+            502,
+            "Could not write up the day. Try again. [upstream: refusal]",
+          ),
+        );
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(502);
+
+        const written = spies
+          .flatMap((spy) => spy.mock.calls)
+          .flat()
+          .map((entry) =>
+            typeof entry === "string" ? entry : JSON.stringify(entry),
+          )
+          .join(" ");
+        // Booleans, so a failure cannot print what was captured.
+        for (const sentinel of [
+          "title-sentinel-5a1d",
+          "note-sentinel-7f3b",
+          "narrative-sentinel-2c8e",
+        ]) {
+          expect(written.includes(sentinel)).toBe(false);
+        }
+        // The failure itself is still logged: kind and label, nothing else.
+        expect(written.includes("[upstream: refusal]")).toBe(true);
+      });
+    });
+
+    describe("the per-user rate limit", () => {
+      it(`refuses the ${String(NARRATIVE_RATE_LIMIT_MAX + 1)}th write-up in the window with a 429 and Retry-After`, async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        for (let i = 0; i < NARRATIVE_RATE_LIMIT_MAX; i += 1) {
+          await request(app)
+            .post("/api/summary/narrative")
+            .set("Cookie", cookie)
+            .send({ date: TODAY })
+            .expect(200);
+        }
+
+        const refused = await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY });
+
+        expect(refused.status).toBe(429);
+        expect(refused.body).toEqual({ error: "Too Many Requests" });
+        const retryAfter = Number(refused.headers["retry-after"]);
+        expect(retryAfter).toBeGreaterThan(0);
+        expect(retryAfter).toBeLessThanOrEqual(
+          NARRATIVE_RATE_LIMIT_WINDOW_MS / 1000,
+        );
+        expect(narrator.writeDayNarrative).toHaveBeenCalledTimes(
+          NARRATIVE_RATE_LIMIT_MAX,
+        );
+      });
+
+      it("is five per ten minutes", () => {
+        expect(NARRATIVE_RATE_LIMIT_MAX).toBe(5);
+        expect(NARRATIVE_RATE_LIMIT_WINDOW_MS).toBe(10 * 60 * 1000);
+      });
+
+      it("does not meter the GET, before or after the budget is spent", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        // Far more reads than the write-up budget allows: none is refused,
+        // and none is counted.
+        for (let i = 0; i < NARRATIVE_RATE_LIMIT_MAX * 2; i += 1) {
+          await request(app)
+            .get(`/api/summary?date=${TODAY}`)
+            .set("Cookie", cookie)
+            .expect(200);
+        }
+        for (let i = 0; i < NARRATIVE_RATE_LIMIT_MAX; i += 1) {
+          await request(app)
+            .post("/api/summary/narrative")
+            .set("Cookie", cookie)
+            .send({ date: TODAY })
+            .expect(200);
+        }
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(429);
+
+        await request(app)
+          .get(`/api/summary?date=${TODAY}`)
+          .set("Cookie", cookie)
+          .expect(200);
+      });
+
+      it("does not spend the budget on a body the validator refuses", async () => {
+        atNoonChicago();
+        seedBusyDay();
+        const { app, cookie } = await signedInApp(SESSION_USER_A);
+
+        for (let i = 0; i < NARRATIVE_RATE_LIMIT_MAX + 3; i += 1) {
+          await request(app)
+            .post("/api/summary/narrative")
+            .set("Cookie", cookie)
+            .send({ date: "not a date" })
+            .expect(400);
+        }
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookie)
+          .send({ date: TODAY })
+          .expect(200);
+      });
+
+      it("does not let one user's exhausted budget 429 another user", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime(new Date("2026-12-08T12:00:00.000Z"));
+        seedBusyDay(TODAY, USER_A_ID);
+        seedBusyDay(TODAY, USER_B_ID);
+        const app = buildApp();
+        const cookieA = await signInAs(app, SESSION_USER_A);
+        const cookieB = await signInAs(app, SESSION_USER_B);
+
+        for (let i = 0; i < NARRATIVE_RATE_LIMIT_MAX; i += 1) {
+          await request(app)
+            .post("/api/summary/narrative")
+            .set("Cookie", cookieA)
+            .send({ date: TODAY })
+            .expect(200);
+        }
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookieA)
+          .send({ date: TODAY })
+          .expect(429);
+
+        await request(app)
+          .post("/api/summary/narrative")
+          .set("Cookie", cookieB)
+          .send({ date: TODAY })
+          .expect(200);
+      });
+    });
+
+    describe("the auth gate", () => {
+      it("refuses an unauthenticated request before any statement or Claude call", async () => {
+        seedBusyDay();
+
+        const response = await request(buildApp())
+          .post("/api/summary/narrative")
+          .send({ date: TODAY });
+
+        expect(response.status).toBe(401);
+        expectNoSummaryStatement();
+        expect(narrator.writeDayNarrative).not.toHaveBeenCalled();
+        expect(db.daySummaryUpsert).not.toHaveBeenCalled();
+      });
+
+      it("refuses an unauthenticated request with an invalid body as a 401, not a 400", async () => {
+        const response = await request(buildApp())
+          .post("/api/summary/narrative")
+          .send({ date: "nope" });
+
+        expect(response.status).toBe(401);
+      });
     });
   });
 });

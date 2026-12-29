@@ -20,6 +20,7 @@ vi.mock("@mise/db", () => ({
     sessionSegment: { findMany: db.reject },
     sessionTask: { findMany: db.reject },
     task: { count: db.reject },
+    daySummary: { findUnique: db.reject, upsert: db.reject },
   },
 }));
 
@@ -29,14 +30,17 @@ import type {
   TaskOutcome,
 } from "@mise/shared";
 
+import { AppError } from "../errors.js";
 import { zonedTimeToUtc } from "../timezone.js";
 import {
   aggregateDaySummary,
+  generateDayNarrative,
   getDaySummary,
   type DaySummaryRows,
   type DayWindow,
   type SummaryBlockRow,
   type SummaryClient,
+  type SummaryNarrativeRow,
   type SummarySegmentRow,
   type SummarySessionTaskRow,
 } from "./summary.js";
@@ -148,7 +152,10 @@ function rows(partial: Partial<DaySummaryRows> = {}): DaySummaryRows {
   };
 }
 
-function taskRow(summary: DaySummaryDto, taskId: string): DaySummaryTaskDto {
+function taskRow(
+  summary: Pick<DaySummaryDto, "tasks">,
+  taskId: string,
+): DaySummaryTaskDto {
   const row = summary.tasks.find((task) => task.taskId === taskId);
   expect(row, `expected a ${taskId} row`).toBeDefined();
 
@@ -1098,6 +1105,13 @@ type FindSessionTasksArgs = Parameters<
   SummaryClient["sessionTask"]["findMany"]
 >[0];
 type CountDeferredArgs = Parameters<SummaryClient["task"]["count"]>[0];
+type FindNarrativeArgs = Parameters<
+  SummaryClient["daySummary"]["findUnique"]
+>[0];
+type UpsertNarrativeArgs = Parameters<SummaryClient["daySummary"]["upsert"]>[0];
+
+/** The instant the harness's upsert reports, absent an override. */
+const UPSERTED_AT = new Date("2026-12-09T23:30:00.000Z");
 
 interface Harness {
   client: SummaryClient;
@@ -1106,6 +1120,8 @@ interface Harness {
   segments: FindSegmentsArgs[];
   sessionTasks: FindSessionTasksArgs[];
   counts: CountDeferredArgs[];
+  narratives: FindNarrativeArgs[];
+  upserts: UpsertNarrativeArgs[];
   /** Every statement's arguments, for the "nobody else's id" sweep. */
   all: () => unknown[];
 }
@@ -1117,15 +1133,24 @@ interface Harness {
  * being gone.
  */
 function harness(
-  options: { timezone?: string | null; rows?: Partial<DaySummaryRows> } = {},
+  options: {
+    timezone?: string | null;
+    rows?: Partial<DaySummaryRows>;
+    /** The stored narrative row, if the day has one. */
+    stored?: SummaryNarrativeRow | null;
+    /** `updatedAt` the upsert stamps; defaults to `UPSERTED_AT`. */
+    upsertedAt?: Date;
+  } = {},
 ): Harness {
-  const { timezone = "UTC" } = options;
+  const { timezone = "UTC", stored = null, upsertedAt = UPSERTED_AT } = options;
   const data = rows(options.rows);
   const users: FindUserArgs[] = [];
   const plans: FindPlanArgs[] = [];
   const segments: FindSegmentsArgs[] = [];
   const sessionTasks: FindSessionTasksArgs[] = [];
   const counts: CountDeferredArgs[] = [];
+  const narratives: FindNarrativeArgs[] = [];
+  const upserts: UpsertNarrativeArgs[] = [];
 
   const client: SummaryClient = {
     user: {
@@ -1163,6 +1188,21 @@ function harness(
         return Promise.resolve(data.deferredCount);
       },
     },
+    daySummary: {
+      findUnique: (args) => {
+        narratives.push(args);
+
+        return Promise.resolve(stored);
+      },
+      upsert: (args) => {
+        upserts.push(args);
+
+        return Promise.resolve({
+          narrative: args.create.narrative,
+          updatedAt: upsertedAt,
+        });
+      },
+    },
   };
 
   return {
@@ -1172,13 +1212,23 @@ function harness(
     segments,
     sessionTasks,
     counts,
-    all: () => [...users, ...plans, ...segments, ...sessionTasks, ...counts],
+    narratives,
+    upserts,
+    all: () => [
+      ...users,
+      ...plans,
+      ...segments,
+      ...sessionTasks,
+      ...counts,
+      ...narratives,
+      ...upserts,
+    ],
   };
 }
 
 describe("getDaySummary", () => {
   describe("the user scope", () => {
-    it("carries the user on every one of its five statements", async () => {
+    it("carries the user on every one of its six statements", async () => {
       const h = harness();
 
       await getDaySummary(USER_ID, day(DAY), h.client);
@@ -1197,6 +1247,10 @@ describe("getDaySummary", () => {
       expect(h.sessionTasks[0]?.where.session.userId).toBe(USER_ID);
       expect(h.counts).toHaveLength(1);
       expect(h.counts[0]?.where.userId).toBe(USER_ID);
+      expect(h.narratives).toHaveLength(1);
+      expect(h.narratives[0]?.where.userId_date.userId).toBe(USER_ID);
+      // A read never writes.
+      expect(h.upserts).toHaveLength(0);
     });
 
     it("names no other user anywhere in the five statements", async () => {
@@ -1285,6 +1339,16 @@ describe("getDaySummary", () => {
           count: ({ where }) =>
             Promise.resolve(deferredByUser[where.userId] ?? 0),
         },
+        daySummary: {
+          findUnique: ({ where }) =>
+            Promise.resolve(
+              where.userId_date.userId === USER_ID
+                ? { narrative: "ours", updatedAt: UPSERTED_AT }
+                : { narrative: "theirs", updatedAt: UPSERTED_AT },
+            ),
+          upsert: () =>
+            Promise.reject(new Error("a read must not write a narrative")),
+        },
       };
 
       const summary = await getDaySummary(USER_ID, day(DAY), client);
@@ -1292,6 +1356,7 @@ describe("getDaySummary", () => {
       expect(summary.tasks.map((task) => task.taskId)).toEqual(["task-ours"]);
       expect(summary.totals).toEqual({ planned: 45, actual: 30, unplanned: 0 });
       expect(summary.counts).toEqual({ completed: 1, deferred: 3 });
+      expect(summary.narrative).toBe("ours");
     });
   });
 
@@ -1406,8 +1471,9 @@ describe("getDaySummary", () => {
 
       await getDaySummary(USER_ID, day(DAY), h.client);
 
-      // One round of five statements, with the title in the select — a summary
-      // that fetched titles per row would be an N+1 on the day's tasks.
+      // One round of six statements — the five the numbers come from and the
+      // narrative read — with the title in the select: a summary that fetched
+      // titles per row would be an N+1 on the day's tasks.
       expect(h.plans[0]?.select.blocks.select.task).toEqual({
         select: { title: true },
       });
@@ -1415,7 +1481,7 @@ describe("getDaySummary", () => {
       expect(h.sessionTasks[0]?.select.task).toEqual({
         select: { title: true },
       });
-      expect(h.all()).toHaveLength(5);
+      expect(h.all()).toHaveLength(6);
     });
 
     it("reads each segment's session for its planned end, still scoped by user", async () => {
@@ -1523,6 +1589,8 @@ describe("getDaySummary", () => {
         tasks: [],
         totals: { planned: 0, actual: 0, unplanned: 0 },
         counts: { completed: 0, deferred: 0 },
+        narrative: null,
+        narrativeUpdatedAt: null,
       });
     });
 
@@ -1540,6 +1608,7 @@ describe("getDaySummary", () => {
       expect(h.segments).toHaveLength(0);
       expect(h.sessionTasks).toHaveLength(0);
       expect(h.counts).toHaveLength(0);
+      expect(h.narratives).toHaveLength(0);
       const error = await getDaySummary(USER_ID, day(DAY), h.client).catch(
         (reason: unknown) => reason,
       );
@@ -1611,7 +1680,283 @@ describe("getDaySummary", () => {
         ],
         totals: { planned: 60, actual: 65, unplanned: 20 },
         counts: { completed: 1, deferred: 4 },
+        narrative: null,
+        narrativeUpdatedAt: null,
       });
     });
+  });
+});
+
+describe("getDaySummary's stored narrative", () => {
+  it("is null, with a null timestamp, for a day nobody wrote up", async () => {
+    const h = harness({ timezone: ZONE, stored: null });
+
+    const summary = await getDaySummary(USER_ID, day(DAY), h.client);
+
+    expect(summary.narrative).toBeNull();
+    expect(summary.narrativeUpdatedAt).toBeNull();
+  });
+
+  it("returns the stored text and the instant it was last written", async () => {
+    const h = harness({
+      timezone: ZONE,
+      stored: {
+        narrative: "You planned two things.",
+        updatedAt: new Date("2026-12-09T23:10:00.000Z"),
+      },
+    });
+
+    const summary = await getDaySummary(USER_ID, day(DAY), h.client);
+
+    expect(summary.narrative).toBe("You planned two things.");
+    expect(summary.narrativeUpdatedAt).toBe("2026-12-09T23:10:00.000Z");
+  });
+
+  it("reads the row for the requested day, by the user-and-day composite", async () => {
+    const h = harness({ timezone: ZONE });
+
+    await getDaySummary(USER_ID, day("2026-12-07"), h.client);
+
+    expect(h.narratives).toEqual([
+      {
+        where: {
+          userId_date: { userId: USER_ID, date: day("2026-12-07") },
+        },
+        select: { narrative: true, updatedAt: true },
+      },
+    ]);
+  });
+
+  it("reads the row for the defaulted day, in the stored zone", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    // 23:00 on the 9th in Chicago, already the 10th in UTC.
+    vi.setSystemTime(new Date("2026-12-10T05:00:00.000Z"));
+    const h = harness({ timezone: ZONE });
+
+    await getDaySummary(USER_ID, undefined, h.client);
+
+    expect(h.narratives[0]?.where.userId_date.date).toEqual(day(DAY));
+  });
+});
+
+describe("generateDayNarrative", () => {
+  /** A day with one planned, worked, reported-on task. */
+  const BUSY_DAY: Partial<DaySummaryRows> = {
+    plan: {
+      blocks: [
+        block(
+          "task-planned",
+          "2026-12-09T15:00:00.000Z",
+          "2026-12-09T16:00:00.000Z",
+        ),
+      ],
+    },
+    segments: [
+      segment(
+        "task-planned",
+        "2026-12-09T15:05:00.000Z",
+        "2026-12-09T15:50:00.000Z",
+      ),
+    ],
+    sessionTasks: [
+      outcome("task-planned", "DONE", "merged", "2026-12-09T15:50:00.000Z"),
+    ],
+    deferredCount: 2,
+  };
+
+  /** Noon on the 9th in Chicago: `DAY` is today. */
+  const NOW = new Date("2026-12-09T18:00:00.000Z");
+
+  function narrator(text = "You planned one thing and finished it.") {
+    return vi.fn<(summary: unknown) => Promise<string>>(() =>
+      Promise.resolve(text),
+    );
+  }
+
+  function atNow(): void {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(NOW);
+  }
+
+  it("narrates the day's own summary, once, and stores what came back", async () => {
+    atNow();
+    const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+    const narrate = narrator();
+
+    const result = await generateDayNarrative(
+      USER_ID,
+      day(DAY),
+      h.client,
+      narrate,
+    );
+
+    // The narrator's whole input is the summary `getDaySummary` derives from
+    // the same rows — nothing else is read for it.
+    expect(narrate).toHaveBeenCalledTimes(1);
+    expect(narrate).toHaveBeenCalledWith({
+      date: DAY,
+      tasks: [
+        {
+          taskId: "task-planned",
+          title: "task-planned title",
+          plannedMin: 60,
+          actualMin: 45,
+          outcome: "DONE",
+          note: "merged",
+        },
+      ],
+      totals: { planned: 60, actual: 45, unplanned: 0 },
+      counts: { completed: 1, deferred: 2 },
+    });
+    expect(h.upserts).toEqual([
+      {
+        where: { userId_date: { userId: USER_ID, date: day(DAY) } },
+        create: {
+          userId: USER_ID,
+          date: day(DAY),
+          narrative: "You planned one thing and finished it.",
+        },
+        update: { narrative: "You planned one thing and finished it." },
+        select: { narrative: true, updatedAt: true },
+      },
+    ]);
+    expect(result).toEqual({
+      narrative: "You planned one thing and finished it.",
+      narrativeUpdatedAt: UPSERTED_AT.toISOString(),
+    });
+  });
+
+  it("does not read the stored narrative to write a new one", async () => {
+    atNow();
+    const h = harness({
+      timezone: ZONE,
+      rows: BUSY_DAY,
+      stored: { narrative: "the old one", updatedAt: UPSERTED_AT },
+    });
+
+    await generateDayNarrative(USER_ID, day(DAY), h.client, narrator());
+
+    expect(h.narratives).toHaveLength(0);
+  });
+
+  it("carries the user on every statement and names nobody else", async () => {
+    atNow();
+    const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+
+    await generateDayNarrative(USER_ID, day(DAY), h.client, narrator());
+
+    expect(h.users[0]?.where.id).toBe(USER_ID);
+    expect(h.plans[0]?.where.userId_date.userId).toBe(USER_ID);
+    expect(h.segments[0]?.where.session.userId).toBe(USER_ID);
+    expect(h.sessionTasks[0]?.where.session.userId).toBe(USER_ID);
+    expect(h.counts[0]?.where.userId).toBe(USER_ID);
+    expect(h.upserts[0]?.where.userId_date.userId).toBe(USER_ID);
+    expect(h.upserts[0]?.create.userId).toBe(USER_ID);
+    expect(JSON.stringify(h.all())).not.toContain(OTHER_USER_ID);
+  });
+
+  describe("a day after today", () => {
+    it("is a 400 in the validator's shape, before any day read or Claude call", async () => {
+      atNow();
+      const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+      const narrate = narrator();
+
+      const error = await generateDayNarrative(
+        USER_ID,
+        day("2026-12-10"),
+        h.client,
+        narrate,
+      ).catch((reason: unknown) => reason);
+
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).status).toBe(400);
+      expect((error as AppError).message).toBe("Validation failed");
+      expect((error as AppError).fields).toEqual({
+        date: "Must be today or a past day",
+      });
+      expect(h.plans).toHaveLength(0);
+      expect(narrate).not.toHaveBeenCalled();
+      expect(h.upserts).toHaveLength(0);
+    });
+
+    it("is measured in the stored zone, not in UTC", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      // 23:00 on the 9th in Chicago; the 10th has begun in UTC but not here.
+      vi.setSystemTime(new Date("2026-12-10T05:00:00.000Z"));
+      const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+      const narrate = narrator();
+
+      await expect(
+        generateDayNarrative(USER_ID, day("2026-12-10"), h.client, narrate),
+      ).rejects.toMatchObject({ status: 400 });
+      await expect(
+        generateDayNarrative(USER_ID, day(DAY), h.client, narrate),
+      ).resolves.toBeDefined();
+    });
+
+    it("allows a past day", async () => {
+      atNow();
+      const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+
+      await expect(
+        generateDayNarrative(USER_ID, day("2026-12-01"), h.client, narrator()),
+      ).resolves.toBeDefined();
+      expect(h.upserts[0]?.where.userId_date.date).toEqual(day("2026-12-01"));
+    });
+  });
+
+  describe("an empty day", () => {
+    it("is a 409 with no Claude call and nothing stored", async () => {
+      atNow();
+      const h = harness({ timezone: ZONE, rows: { deferredCount: 4 } });
+      const narrate = narrator();
+
+      const error = await generateDayNarrative(
+        USER_ID,
+        day(DAY),
+        h.client,
+        narrate,
+      ).catch((reason: unknown) => reason);
+
+      // A carried-over count alone is not a day: nothing was planned or worked.
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).status).toBe(409);
+      expect((error as AppError).message).toBe(
+        "There's nothing on that day to write up.",
+      );
+      expect(narrate).not.toHaveBeenCalled();
+      expect(h.upserts).toHaveLength(0);
+    });
+
+    it("writes up a day that was only planned", async () => {
+      atNow();
+      const h = harness({ timezone: ZONE, rows: { plan: BUSY_DAY.plan } });
+
+      await expect(
+        generateDayNarrative(USER_ID, day(DAY), h.client, narrator()),
+      ).resolves.toBeDefined();
+    });
+  });
+
+  it("stores nothing when the narrator fails, and passes its error through", async () => {
+    atNow();
+    const h = harness({ timezone: ZONE, rows: BUSY_DAY });
+    const failure = new AppError(502, "upstream");
+    const narrate = vi.fn(() => Promise.reject(failure));
+
+    await expect(
+      generateDayNarrative(USER_ID, day(DAY), h.client, narrate),
+    ).rejects.toBe(failure);
+    expect(h.upserts).toHaveLength(0);
+  });
+
+  it("throws without a Claude call when the user row is gone", async () => {
+    const h = harness({ timezone: null });
+    const narrate = narrator();
+
+    await expect(
+      generateDayNarrative(USER_ID, day(DAY), h.client, narrate),
+    ).rejects.toThrow(/user row is gone/);
+    expect(narrate).not.toHaveBeenCalled();
   });
 });

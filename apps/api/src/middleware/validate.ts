@@ -17,8 +17,12 @@ export type ValidationSource = "body" | "query" | "params";
  */
 export const ROOT_FIELD_KEY = "_root";
 
-/** The one message a failed validation answers with. */
-const VALIDATION_FAILED = "Validation failed";
+/**
+ * The one message a failed validation answers with. Exported for the few
+ * refusals a schema cannot make because they need a database read (a day that
+ * is in the future in the user's stored zone) and must still look like one.
+ */
+export const VALIDATION_FAILED = "Validation failed";
 
 type ZodIssue = z.ZodError["issues"][number];
 

@@ -1,15 +1,19 @@
 // End-of-day summary — the module that reads a day's plan, its segments and its
-// outcomes together and answers "how did that day actually go?". It writes
-// nothing and stores nothing: every number here is derived at read time from
-// rows `services/planner.ts` and `services/sessions.ts` own, which is also why
+// outcomes together and answers "how did that day actually go?". No number is
+// stored: every one here is derived at read time from rows
+// `services/planner.ts` and `services/sessions.ts` own, which is also why
 // re-reading a past day can return different numbers than it did yesterday (see
 // `counts.deferred` in `DaySummaryDto`).
 //
-// Every statement carries the user. The plan is addressed by its `[userId,
-// date]` composite; `SessionSegment` and `SessionTask` have no `userId` column
-// and reach the user through `session: { userId }`, exactly as in
-// `services/sessions.ts`; the deferred count is keyed by `userId` and the zone
-// read by `id`.
+// The one thing this module does store is the day's narrative — the written
+// account `generateDayNarrative` asks `services/dayNarrative.ts` for and keeps
+// in `DaySummary`, one row per user per day, replaced when asked for again.
+//
+// Every statement carries the user. The plan and the narrative are addressed by
+// their `[userId, date]` composites; `SessionSegment` and `SessionTask` have no
+// `userId` column and reach the user through `session: { userId }`, exactly as
+// in `services/sessions.ts`; the deferred count is keyed by `userId` and the
+// zone read by `id`.
 //
 // The reads are one round, never a loop: each select joins the task title it
 // needs rather than fetching it per row, and all of the arithmetic happens
@@ -19,12 +23,16 @@
 // without a database.
 import { prisma } from "@mise/db";
 import type {
+  DayNarrativeResponse,
   DaySummaryDto,
   DaySummaryTaskDto,
   TaskOutcome,
 } from "@mise/shared";
 import type { TaskStatus } from "@mise/shared";
 
+import { AppError } from "../errors.js";
+import { VALIDATION_FAILED } from "../middleware/validate.js";
+import { writeDayNarrative, type NarratableDay } from "./dayNarrative.js";
 import {
   localDay,
   localDayStart,
@@ -270,7 +278,41 @@ type CountDeferredArgs = {
 };
 
 /**
- * The slice of the Prisma client used here, narrowed to the five statements
+ * The stored narrative as both statements below return it: the text and the
+ * instant it was last written. `updatedAt`, not `createdAt` — a rewrite
+ * replaces the text in place, and the DTO reports when the text shown was
+ * written.
+ */
+export interface SummaryNarrativeRow {
+  narrative: string;
+  updatedAt: Date;
+}
+
+const SUMMARY_NARRATIVE_SELECT = {
+  narrative: true,
+  updatedAt: true,
+} satisfies Record<keyof SummaryNarrativeRow, true>;
+
+/** The day's narrative, by the `[userId, date]` composite it is stored under. */
+type FindNarrativeArgs = {
+  where: { userId_date: { userId: string; date: Date } };
+  select: typeof SUMMARY_NARRATIVE_SELECT;
+};
+
+/**
+ * Writes the day's narrative: created the first time, replaced after. One
+ * statement, so the "asking again replaces it" rule needs no transaction and
+ * two requests racing on a first write cannot both insert.
+ */
+type UpsertNarrativeArgs = {
+  where: { userId_date: { userId: string; date: Date } };
+  create: { userId: string; date: Date; narrative: string };
+  update: { narrative: string };
+  select: typeof SUMMARY_NARRATIVE_SELECT;
+};
+
+/**
+ * The slice of the Prisma client used here, narrowed to the seven statements
  * this module issues so a test can pass a double instead of a database. The
  * shared singleton is the default argument; nothing here constructs a client.
  *
@@ -299,6 +341,12 @@ export interface SummaryClient {
   };
   task: {
     count: (args: CountDeferredArgs) => Promise<number>;
+  };
+  daySummary: {
+    findUnique: (
+      args: FindNarrativeArgs,
+    ) => Promise<SummaryNarrativeRow | null>;
+    upsert: (args: UpsertNarrativeArgs) => Promise<SummaryNarrativeRow>;
   };
 }
 
@@ -438,12 +486,15 @@ function pastPlannedEnd(
  * not of the underlying milliseconds: the numbers in the response add up to the
  * ones beside them, which matters more here than a total that is right to the
  * millisecond about a day nobody measured in milliseconds.
+ *
+ * It returns the derived part of the DTO only (`NarratableDay`): the stored
+ * narrative is not arithmetic, and `getDaySummary` adds it.
  */
 export function aggregateDaySummary(
   rows: DaySummaryRows,
   window: DayWindow,
   now: Date,
-): DaySummaryDto {
+): NarratableDay {
   const tallies = new Map<string, TaskTally>();
 
   // The title comes from whichever row introduced the task; all three reads
@@ -617,32 +668,11 @@ function missingUserRow(): Error {
 }
 
 /**
- * The end-of-day summary for one local calendar day. `date` is the UTC midnight
- * standing for that day (the `@db.Date` representation `getPlan` also takes);
- * omitted, it is today in this user's own stored zone — "today" the way
- * `todayFor` in `routes/plan.ts` resolves it, resolved here because this
- * function has to read the zone anyway to know where the day's edges are.
- *
- * A day with nothing planned and nothing worked is a summary, not a 404: the
- * four reads come back empty and the aggregate returns the empty shape
- * `DaySummaryDto` documents.
- *
- * One clock read for the whole request, taken before the queries: it picks the
- * default day and clamps every open segment, so the two cannot disagree about
- * when "now" was. The four reads are issued together — they are independent,
- * and four sequential round trips to the database is three more than this
- * endpoint needs — and deliberately not in a transaction: the only skew they
- * can see is a session that ends mid-request, which costs an outcome alongside
- * a segment still clamped to now, and that is a summary of the day one instant
- * earlier rather than a wrong one.
+ * The zone this user's days are measured in, already resolvable — the first
+ * read of every entry point here, since neither "today" nor a day's edges are
+ * known without it.
  */
-export async function getDaySummary(
-  userId: string,
-  date?: Date,
-  client: SummaryClient = prisma,
-): Promise<DaySummaryDto> {
-  const now = new Date();
-
+async function zoneOf(userId: string, client: SummaryClient): Promise<string> {
   const user = await client.user.findUnique({
     where: { id: userId },
     select: { timezone: true },
@@ -651,8 +681,25 @@ export async function getDaySummary(
     throw missingUserRow();
   }
 
-  const zone = resolvableZoneOrDefault(user.timezone);
-  const day = date ?? localDay(now, zone);
+  return resolvableZoneOrDefault(user.timezone);
+}
+
+/**
+ * The derived summary of one day: the four reads and the aggregate. The four
+ * are issued together — they are independent, and four sequential round trips
+ * to the database is three more than a request needs — and deliberately not in
+ * a transaction: the only skew they can see is a session that ends
+ * mid-request, which costs an outcome alongside a segment still clamped to
+ * now, and that is a summary of the day one instant earlier rather than a
+ * wrong one.
+ */
+async function summarizeDay(
+  userId: string,
+  day: Date,
+  zone: string,
+  now: Date,
+  client: SummaryClient,
+): Promise<NarratableDay> {
   const window = dayWindow(day, zone);
 
   const [plan, segments, sessionTasks, deferredCount] = await Promise.all([
@@ -691,4 +738,104 @@ export async function getDaySummary(
     window,
     now,
   );
+}
+
+/**
+ * The end-of-day summary for one local calendar day. `date` is the UTC midnight
+ * standing for that day (the `@db.Date` representation `getPlan` also takes);
+ * omitted, it is today in this user's own stored zone — "today" the way
+ * `todayFor` in `routes/plan.ts` resolves it, resolved here because this
+ * function has to read the zone anyway to know where the day's edges are.
+ *
+ * A day with nothing planned and nothing worked is a summary, not a 404: the
+ * four reads come back empty and the aggregate returns the empty shape
+ * `DaySummaryDto` documents. A day nobody asked a narrative for carries `null`
+ * for both narrative fields.
+ *
+ * One clock read for the whole request, taken before the queries: it picks the
+ * default day and clamps every open segment, so the two cannot disagree about
+ * when "now" was. The narrative read rides alongside the four in
+ * `summarizeDay`, for the same reason they ride alongside each other.
+ */
+export async function getDaySummary(
+  userId: string,
+  date?: Date,
+  client: SummaryClient = prisma,
+): Promise<DaySummaryDto> {
+  const now = new Date();
+
+  const zone = await zoneOf(userId, client);
+  const day = date ?? localDay(now, zone);
+
+  const [summary, stored] = await Promise.all([
+    summarizeDay(userId, day, zone, now, client),
+    client.daySummary.findUnique({
+      where: { userId_date: { userId, date: day } },
+      select: SUMMARY_NARRATIVE_SELECT,
+    }),
+  ]);
+
+  return {
+    ...summary,
+    narrative: stored?.narrative ?? null,
+    narrativeUpdatedAt: stored?.updatedAt.toISOString() ?? null,
+  };
+}
+
+/** The 409 for a day with nothing on it. Answered with, so it names no data. */
+const NOTHING_TO_WRITE_UP = "There's nothing on that day to write up.";
+
+/** The per-field message for a day that has not happened yet. */
+const FUTURE_DAY = "Must be today or a past day";
+
+/** How `generateDayNarrative` gets its text; a parameter so a test can stand in for Claude. */
+type Narrate = (day: NarratableDay) => Promise<string>;
+
+/**
+ * Writes the narrative for one local calendar day and stores it, replacing any
+ * the day already had. `date` is the UTC midnight standing for the day, as for
+ * `getDaySummary`.
+ *
+ * Two refusals come before the Claude call, so neither costs one:
+ * - a day after today in the stored zone is a 400 in the validator's own
+ *   shape — "today" is only known here, once the zone is read, which is why
+ *   the schema cannot refuse it;
+ * - a day with nothing planned and nothing worked is a 409. `tasks` is empty
+ *   exactly then: every block, counted segment and outcome puts a row in it.
+ *
+ * The prompt is built from the summary this module already derives and from
+ * nothing else — no extra read. A failed call throws before the upsert, so it
+ * stores nothing and leaves a narrative already there untouched.
+ */
+export async function generateDayNarrative(
+  userId: string,
+  date: Date,
+  client: SummaryClient = prisma,
+  narrate: Narrate = writeDayNarrative,
+): Promise<DayNarrativeResponse> {
+  const now = new Date();
+
+  const zone = await zoneOf(userId, client);
+  if (date.getTime() > localDay(now, zone).getTime()) {
+    throw new AppError(400, VALIDATION_FAILED, { date: FUTURE_DAY });
+  }
+
+  const summary = await summarizeDay(userId, date, zone, now, client);
+  if (summary.tasks.length === 0) {
+    throw new AppError(409, NOTHING_TO_WRITE_UP);
+  }
+
+  const narrative = await narrate(summary);
+
+  const stored = await client.daySummary.upsert({
+    where: { userId_date: { userId, date } },
+    create: { userId, date, narrative },
+    update: { narrative },
+    select: SUMMARY_NARRATIVE_SELECT,
+  });
+
+  return {
+    narrative: stored.narrative,
+    narrativeUpdatedAt: stored.updatedAt.toISOString(),
+  };
 }

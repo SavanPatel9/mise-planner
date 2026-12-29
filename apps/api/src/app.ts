@@ -18,7 +18,7 @@ import { healthRouter } from "./routes/health.js";
 import { createPlanRouter } from "./routes/plan.js";
 import { sessionsRouter } from "./routes/sessions.js";
 import { settingsRouter } from "./routes/settings.js";
-import { summaryRouter } from "./routes/summary.js";
+import { createSummaryRouter } from "./routes/summary.js";
 import { tasksRouter } from "./routes/tasks.js";
 
 export interface CreateAppOptions {
@@ -118,9 +118,10 @@ export function createApp(options: CreateAppOptions = {}) {
   // Same reason as the dump router: `POST /today` carries its own per-user
   // rate limiter.
   mountGated("/api/plan", createPlanRouter());
-  // Not a factory and no limiter of its own: a read, metered by the general
-  // `/api` budget above — see `routes/summary.ts`.
-  mountGated("/api/summary", summaryRouter);
+  // A factory for the same reason again: `POST /narrative` carries its own
+  // per-user rate limiter. The read beside it is metered by the general `/api`
+  // budget above — see `routes/summary.ts`.
+  mountGated("/api/summary", createSummaryRouter());
 
   app.use(notFound);
   app.use(errorHandler);

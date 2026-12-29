@@ -31,6 +31,7 @@ model User {
   sessions       Session[]
   integrations   Integration[]
   dailyPlans     DailyPlan[]
+  daySummaries   DaySummary[]
 }
 
 // How `User.timezone` got its value. Browser detection may fill a `DETECTED`
@@ -143,6 +144,21 @@ model DailyPlan {
 }
 
 // An ordered, time-boxed slot for a task within a day's plan
+// The written account of one local day, produced on request by one Claude call
+// and replaced wholesale when asked for again. The numbers beside it are never
+// stored — `services/summary.ts` derives them at read time.
+model DaySummary {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date      DateTime @db.Date
+  narrative String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, date])
+}
+
 model PlanBlock {
   id             String    @id @default(cuid())
   planId         String

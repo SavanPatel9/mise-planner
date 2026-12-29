@@ -6,18 +6,16 @@
 // message of any 5xx `AppError`, so a message is only safe if it cannot have
 // been built out of the dump: the messages below are fixed constants, and the
 // only thing ever interpolated into one is a failing class's name and HTTP
-// status (see `upstreamLabel`), never an error's message, body, or headers.
-import Anthropic from "@anthropic-ai/sdk";
+// status (see `upstreamLabel` in `services/claude.ts`), never an error's
+// message, body, or headers.
+import type Anthropic from "@anthropic-ai/sdk";
 import type { AutoParseableOutputFormat } from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import type { ParsedTask } from "@mise/shared";
 import { z } from "zod";
 
-import { requireEnv } from "../env.js";
 import { AppError } from "../errors.js";
-
-/** Thinking is on by default on this model, so no `thinking` param is sent. */
-const MODEL = "claude-opus-5";
+import { anthropic, MODEL, REFUSAL, upstreamFailure } from "./claude.js";
 
 /**
  * Thinking tokens count toward `max_tokens`, so this budget covers the model's
@@ -41,15 +39,6 @@ const MAX_TASKS = 50;
  */
 const EFFORT = "medium";
 
-/** The one stop reason that means no output was produced on purpose. */
-const REFUSAL = "refusal" satisfies Anthropic.Messages.StopReason;
-
-/**
- * Retry-flavoured, because a rate limit clears on its own. Only ever logged by
- * the error handler, never answered with: a 5xx body is the reason phrase.
- */
-const BUSY_MESSAGE = "Claude is busy right now — try again in a moment.";
-
 /** Every other failure, including a refusal and a malformed response. */
 const FAILED_MESSAGE = "Could not parse your brain dump. Try again.";
 
@@ -60,34 +49,6 @@ const FAILED_MESSAGE = "Could not parse your brain dump. Try again.";
  */
 function failedMessage(upstream: string): string {
   return `${FAILED_MESSAGE} [upstream: ${upstream}]`;
-}
-
-/** Used for a throw that is not an `Error`, and for an unrecognizable name. */
-const UNKNOWN_UPSTREAM = "unknown";
-
-/** Anything the SDK declares as a class; anything else is not from the SDK. */
-const CLASS_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
-
-/**
- * The upstream failure's class name, plus its HTTP status when it reports one.
- * Those two and nothing else: a class name is written in the SDK's source and a
- * status is a number, so neither can have been built out of the dump, while the
- * error's `message`, `error` body, and headers all can — `NotFoundError 404`
- * names a renamed model without quoting a syllable of user content.
- */
-function upstreamLabel(err: unknown): string {
-  if (!(err instanceof Error)) {
-    return UNKNOWN_UPSTREAM;
-  }
-
-  const name = CLASS_NAME.test(err.constructor.name)
-    ? err.constructor.name
-    : UNKNOWN_UPSTREAM;
-
-  // `undefined` on an `APIConnectionError`, which never got a response.
-  return err instanceof Anthropic.APIError && typeof err.status === "number"
-    ? `${name} ${String(err.status)}`
-    : name;
 }
 
 // Bounds mirror `createTaskSchema` in `routes/tasks.schema.ts` field for field,
@@ -166,14 +127,8 @@ export interface ParserClient {
   };
 }
 
-/**
- * `new Anthropic()` would find `ANTHROPIC_API_KEY` on its own, but reading it
- * through `requireEnv` makes a missing or blank key a boot-time failure that
- * names the var, rather than a 401 on the first brain dump.
- */
-const defaultClient: ParserClient = new Anthropic({
-  apiKey: requireEnv("ANTHROPIC_API_KEY"),
-});
+/** The shared client: one construction and one key read for every caller. */
+const defaultClient: ParserClient = anthropic;
 
 /**
  * The instructions, built per request because they carry the clock the model
@@ -257,24 +212,6 @@ export async function parseBrainDump(
       dueAt: task.dueAt,
     }));
   } catch (err) {
-    // Re-thrown as-is: the two above are already the generic error, and
-    // rewrapping would lose nothing but say nothing either.
-    if (err instanceof AppError) {
-      throw err;
-    }
-
-    // `RateLimitError` first — it is an `APIError` subclass, and the only one
-    // worth telling the user to retry. Matched on the class, never on message
-    // text, which belongs to the API and can change under us.
-    if (err instanceof Anthropic.RateLimitError) {
-      throw new AppError(503, BUSY_MESSAGE);
-    }
-
-    // Everything else collapses to one error: an `APIError` of any other
-    // status, the `AnthropicError` the SDK throws when the response fails
-    // schema validation, a transport failure, a bug. None of them has a
-    // message that may leave this module, and the caller's recourse is the
-    // same for all of them — only the label says which one it was.
-    throw new AppError(502, failedMessage(upstreamLabel(err)));
+    throw upstreamFailure(err, failedMessage);
   }
 }

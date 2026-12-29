@@ -32,7 +32,12 @@ export type {
   TimezoneSource,
   UpdateSettingsInput,
 } from "./settings.js";
-export type { DaySummaryDto, DaySummaryTaskDto } from "./summary.js";
+export type {
+  DayNarrativeResponse,
+  DaySummaryDto,
+  DaySummaryTaskDto,
+  WriteDayNarrativeInput,
+} from "./summary.js";
 export type {
   BulkCreateTasksInput,
   BulkCreateTasksResponse,
