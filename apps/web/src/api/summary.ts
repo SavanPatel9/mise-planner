@@ -1,6 +1,10 @@
-// The end-of-day summary endpoint, behind the one fetch boundary: callers go
-// through this function rather than naming the path themselves.
-import type { DaySummaryDto } from "@mise/shared";
+// The end-of-day summary endpoints, behind the one fetch boundary: callers go
+// through these functions rather than naming the paths themselves.
+import type {
+  DayNarrativeResponse,
+  DaySummaryDto,
+  WriteDayNarrativeInput,
+} from "@mise/shared";
 
 import { apiFetch } from "./client";
 
@@ -16,4 +20,19 @@ import { apiFetch } from "./client";
  */
 export function getDaySummary(date: string): Promise<DaySummaryDto> {
   return apiFetch<DaySummaryDto>(`/summary?date=${encodeURIComponent(date)}`);
+}
+
+/**
+ * `POST /api/summary/narrative` — has the day written up and stored, and
+ * answers with the text and the instant it was stored. Slow: one Claude call,
+ * several seconds. Refusals arrive as `ApiRequestError`: `409` for a day with
+ * nothing on it, `429` from the route's own budget, `503`/`502` when Claude
+ * could not answer.
+ */
+export function writeDayNarrative(date: string): Promise<DayNarrativeResponse> {
+  const body: WriteDayNarrativeInput = { date };
+  return apiFetch<DayNarrativeResponse>("/summary/narrative", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }

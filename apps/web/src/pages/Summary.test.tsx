@@ -221,12 +221,32 @@ function total(label: string): string {
 }
 
 /**
- * The screen's one live region. `getByRole` rather than `getAllByRole()[0]` on
- * purpose: a second region would be a second thing announcing, and this throws
- * instead of quietly reading the first one.
+ * The status regions with no name of their own. The write-up's region carries
+ * an `aria-label` and is asked for by it (`writeUpRegion`); everything else
+ * that announces on this screen has to be the one region below.
  */
-const liveRegion = () => screen.getByRole("status");
-const liveRegionCount = () => screen.queryAllByRole("status").length;
+const unnamedRegions = () =>
+  screen
+    .queryAllByRole("status")
+    .filter((region) => !region.hasAttribute("aria-label"));
+
+/**
+ * The screen's one unnamed live region. Throws on any count but one on
+ * purpose: a second region would be a second thing announcing, and this
+ * refuses instead of quietly reading the first one.
+ */
+const liveRegion = () => {
+  const regions = unnamedRegions();
+  const [only] = regions;
+  if (regions.length !== 1 || only === undefined) {
+    throw new Error(
+      `expected one unnamed status region, found ${String(regions.length)}`,
+    );
+  }
+
+  return only;
+};
+const liveRegionCount = () => unnamedRegions().length;
 
 const dayInput = () => screen.getByLabelText<HTMLInputElement>("Day");
 const previousDay = () => screen.getByRole("button", { name: "Previous day" });
@@ -266,9 +286,7 @@ describe("Summary load", () => {
 
     render(<Summary />);
 
-    expect(
-      within(screen.getByRole("status")).getByText(LOADING),
-    ).toBeInTheDocument();
+    expect(within(liveRegion()).getByText(LOADING)).toBeInTheDocument();
     // Nothing is decided yet: no day drawn, no failure claimed, and no empty
     // day asserted about a day nobody has heard back about.
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
@@ -282,9 +300,7 @@ describe("Summary load", () => {
     await waitFor(() => {
       expect(requestedUrls()).toEqual([`${SUMMARY}?date=${TODAY}`]);
     });
-    expect(
-      within(screen.getByRole("status")).getByText(LOADING),
-    ).toBeInTheDocument();
+    expect(within(liveRegion()).getByText(LOADING)).toBeInTheDocument();
 
     await act(async () => {
       read.resolve(jsonResponse(200, summary()));
@@ -1511,7 +1527,7 @@ describe("Summary marks the day reviewed", () => {
     await waitForTable();
     expect(dayInput()).toHaveValue(YESTERDAY);
     expect(
-      within(screen.getByRole("status")).getByText(loaded(YESTERDAY)),
+      within(liveRegion()).getByText(loaded(YESTERDAY)),
     ).toBeInTheDocument();
     expect(reviewedDay()).toBeNull();
 
@@ -1580,5 +1596,453 @@ describe("Summary marks the day reviewed", () => {
 
     expect(await waitForTable()).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});
+
+describe("Summary write-up", () => {
+  const WRITE = "POST /api/summary/narrative";
+  const WRITE_UP = "Write up my day";
+  const REWRITE = "Rewrite";
+  const WRITING = "Writing…";
+  const WRITING_NOTICE = "Writing up your day — this takes a few seconds.";
+  const READY = "Your write-up is ready.";
+  const WRITE_FAILED = "Couldn't write up the day. Try again.";
+  const RATE_LIMITED =
+    "You've asked for several write-ups in a row. Try again in a few minutes.";
+  const NOTHING_TO_WRITE = "There's nothing on that day to write up.";
+
+  const OLD_TEXT = "You planned an hour on the spec and gave it 45 minutes.";
+  const OLD_AT = "2026-12-10T17:30:00.000Z";
+  const NEW_TEXT = "The spec took most of the morning.\n\nIt is not done yet.";
+  const NEW_AT = "2026-12-10T18:05:00.000Z";
+
+  /** The written-at line, in the arrangement the screen formats it in. */
+  const writtenLine = (iso: string) =>
+    `Written ${new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium",
+      timeStyle: "short",
+    }).format(new Date(iso))}`;
+
+  const writeUpRegion = () => screen.getByRole("status", { name: "Write-up" });
+  const writeUpHeading = () =>
+    screen.queryByRole("heading", { name: "Write-up" });
+  const writeButton = (name: string) => screen.getByRole("button", { name });
+  /**
+   * Matches a paragraph by its whole text, line breaks included — which the
+   * default matcher would collapse before comparing.
+   */
+  const exactText = (text: string) => (_: string, node: Element | null) =>
+    node?.tagName === "P" && node.textContent === text;
+
+  /** The JSON body of every write-up request this test issued, in order. */
+  const writeBodies = (): unknown[] =>
+    fetchMock.mock.calls
+      .filter(
+        ([input, init]) =>
+          init?.method === "POST" &&
+          new URL(String(input), window.location.origin).pathname ===
+            `${SUMMARY}/narrative`,
+      )
+      .map(([, init]) => JSON.parse(String(init?.body)) as unknown);
+
+  const stored = (date = TODAY) =>
+    summary({ date, narrative: OLD_TEXT, narrativeUpdatedAt: OLD_AT });
+  const written = { narrative: NEW_TEXT, narrativeUpdatedAt: NEW_AT };
+
+  it("offers the write-up on a day with work and no narrative", async () => {
+    route({ [READ]: ok(summary()) });
+
+    render(<Summary />);
+    await waitForTable();
+
+    expect(writeButton(WRITE_UP)).toBeEnabled();
+    expect(writeUpHeading()).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Written /)).not.toBeInTheDocument();
+    // Above the table, not after it.
+    expect(
+      writeButton(WRITE_UP).compareDocumentPosition(screen.getByRole("table")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("has its named status region before any press, and empty", async () => {
+    route({ [READ]: ok(summary()) });
+
+    render(<Summary />);
+    await waitForTable();
+
+    expect(writeUpRegion()).toBeEmptyDOMElement();
+    expect(writeBodies()).toEqual([]);
+  });
+
+  it("shows a stored narrative on load, with when it was written and Rewrite", async () => {
+    route({ [READ]: ok(stored()) });
+
+    render(<Summary />);
+    const table = await waitForTable();
+
+    expect(writeUpHeading()).toBeInTheDocument();
+    const text = screen.getByText(OLD_TEXT);
+    expect(text).toHaveClass("whitespace-pre-line");
+    expect(
+      text.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(screen.getByText(writtenLine(OLD_AT))).toBeInTheDocument();
+    expect(writeButton(REWRITE)).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: WRITE_UP }),
+    ).not.toBeInTheDocument();
+    // Loaded, not just written: nothing to announce.
+    expect(writeUpRegion()).toBeEmptyDOMElement();
+  });
+
+  it("shows neither button nor section on an empty day", async () => {
+    route({ [READ]: ok(emptyDay()) });
+
+    render(<Summary />);
+
+    expect(await screen.findByText(NOTHING_HERE)).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: WRITE_UP }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: REWRITE }),
+    ).not.toBeInTheDocument();
+    expect(writeUpHeading()).not.toBeInTheDocument();
+  });
+
+  it("goes busy on a press, then shows the text on the same focused button", async () => {
+    const write = deferred();
+    route({ [READ]: ok(summary()), [WRITE]: () => write.promise });
+
+    render(<Summary />);
+    await waitForTable();
+    const button = writeButton(WRITE_UP);
+    button.focus();
+    fireEvent.click(button);
+
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent(WRITING);
+    expect(writeUpRegion()).toHaveTextContent(WRITING_NOTICE);
+    expect(writeBodies()).toEqual([{ date: TODAY }]);
+
+    await act(async () => {
+      write.resolve(jsonResponse(200, written));
+      await write.promise;
+    });
+
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+    expect(screen.getByText(writtenLine(NEW_AT))).toBeInTheDocument();
+    expect(writeUpHeading()).toBeInTheDocument();
+    // The same element, not a second button in its place.
+    expect(writeButton(REWRITE)).toBe(button);
+    expect(button).toBeEnabled();
+    expect(button).toHaveFocus();
+    expect(writeUpRegion()).toHaveTextContent(READY);
+    expect(writeUpRegion()).not.toHaveTextContent(WRITING_NOTICE);
+    // From the POST's answer: no second read of the day.
+    expect(requestedDates()).toEqual([TODAY]);
+    expect(writeBodies()).toHaveLength(1);
+  });
+
+  it("sends one request for two quick presses", async () => {
+    const write = deferred();
+    route({ [READ]: ok(summary()), [WRITE]: () => write.promise });
+
+    render(<Summary />);
+    await waitForTable();
+    const button = writeButton(WRITE_UP);
+    // One `act`, so the second press lands before any re-render disables the
+    // button: the guard under test is the handler's own.
+    act(() => {
+      button.click();
+      button.click();
+    });
+    fireEvent.click(button);
+
+    expect(writeBodies()).toEqual([{ date: TODAY }]);
+
+    await act(async () => {
+      write.resolve(jsonResponse(200, written));
+      await write.promise;
+    });
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+    expect(writeBodies()).toHaveLength(1);
+  });
+
+  it("keeps the old text through a rewrite and replaces it on success", async () => {
+    const write = deferred();
+    route({ [READ]: ok(stored()), [WRITE]: () => write.promise });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(REWRITE));
+
+    expect(writeButton(WRITING)).toBeDisabled();
+    expect(screen.getByText(OLD_TEXT)).toBeInTheDocument();
+    expect(screen.getByText(writtenLine(OLD_AT))).toBeInTheDocument();
+
+    await act(async () => {
+      write.resolve(jsonResponse(200, written));
+      await write.promise;
+    });
+
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+    expect(screen.queryByText(OLD_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByText(writtenLine(NEW_AT))).toBeInTheDocument();
+    expect(writeButton(REWRITE)).toBeEnabled();
+  });
+
+  const UPSTREAM = "[upstream: overloaded_error req_abc123]";
+  const failures: [string, Handler, string][] = [
+    ["a 429", json(429, { error: "Too Many Requests" }), RATE_LIMITED],
+    ["a 409", json(409, { error: NOTHING_TO_WRITE }), NOTHING_TO_WRITE],
+    [
+      "a 502 carrying an upstream detail",
+      json(502, { error: `Couldn't write that up. ${UPSTREAM}` }),
+      WRITE_FAILED,
+    ],
+    ["a 503", json(503, { error: "Service Unavailable" }), WRITE_FAILED],
+    ["a network failure", offline, WRITE_FAILED],
+  ];
+
+  it.each(failures)(
+    "answers %s with its own line, keeps the old text and re-enables the button",
+    async (_, handler, copy) => {
+      route({ [READ]: ok(stored()), [WRITE]: handler });
+
+      render(<Summary />);
+      await waitForTable();
+      const button = writeButton(REWRITE);
+      button.focus();
+      fireEvent.click(button);
+
+      expect(
+        await within(writeUpRegion()).findByText(copy),
+      ).toBeInTheDocument();
+      // Polite, and said once: not an alert, and not repeated elsewhere.
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(screen.getAllByText(copy)).toHaveLength(1);
+      expect(screen.getByText(OLD_TEXT)).toBeInTheDocument();
+      expect(screen.getByText(writtenLine(OLD_AT))).toBeInTheDocument();
+      // The retry is the same button, under the label it had.
+      expect(writeButton(REWRITE)).toBe(button);
+      expect(button).toBeEnabled();
+      expect(button).toHaveFocus();
+      expect(document.body).not.toHaveTextContent("upstream");
+      expect(document.body).not.toHaveTextContent("req_abc123");
+    },
+  );
+
+  it("offers the first write-up again after it fails, and drops the line once a retry works", async () => {
+    const answers = [
+      jsonResponse(503, { error: "Service Unavailable" }),
+      jsonResponse(200, written),
+    ];
+    route({
+      [READ]: ok(summary()),
+      [WRITE]: () => {
+        const next = answers.shift();
+        return next === undefined
+          ? Promise.reject(new Error("unexpected third write-up"))
+          : Promise.resolve(next);
+      },
+    });
+
+    render(<Summary />);
+    await waitForTable();
+    const button = writeButton(WRITE_UP);
+    fireEvent.click(button);
+
+    expect(
+      await within(writeUpRegion()).findByText(WRITE_FAILED),
+    ).toBeInTheDocument();
+    expect(writeUpHeading()).not.toBeInTheDocument();
+    expect(writeButton(WRITE_UP)).toBe(button);
+
+    fireEvent.click(button);
+
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+    expect(screen.queryByText(WRITE_FAILED)).not.toBeInTheDocument();
+    expect(writeBodies()).toEqual([{ date: TODAY }, { date: TODAY }]);
+  });
+
+  it("never shows a write-up under another day, and leaves that day's button usable", async () => {
+    const todayWrite = deferred();
+    const yesterdayWrite = deferred();
+    const writes = [todayWrite, yesterdayWrite];
+    route({
+      [READ]: byDate({
+        [TODAY]: ok(summary()),
+        [YESTERDAY]: ok(summary({ date: YESTERDAY })),
+      }),
+      [WRITE]: () => {
+        const next = writes.shift();
+        return next === undefined
+          ? Promise.reject(new Error("unexpected third write-up"))
+          : next.promise;
+      },
+    });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(WRITE_UP));
+    expect(writeButton(WRITING)).toBeDisabled();
+
+    fireEvent.click(previousDay());
+    await waitFor(() => {
+      expect(liveRegion()).toHaveTextContent(loaded(YESTERDAY));
+    });
+
+    // Yesterday is not busy because today is.
+    expect(writeButton(WRITE_UP)).toBeEnabled();
+    expect(writeUpRegion()).toBeEmptyDOMElement();
+
+    await act(async () => {
+      todayWrite.resolve(jsonResponse(200, written));
+      await todayWrite.promise;
+    });
+
+    // Today's answer has landed, and yesterday is still the day on screen.
+    expect(dayInput()).toHaveValue(YESTERDAY);
+    expect(screen.queryByText(exactText(NEW_TEXT))).not.toBeInTheDocument();
+    expect(writeUpHeading()).not.toBeInTheDocument();
+    expect(writeUpRegion()).toBeEmptyDOMElement();
+    expect(writeButton(WRITE_UP)).toBeEnabled();
+
+    fireEvent.click(writeButton(WRITE_UP));
+    expect(writeBodies()).toEqual([{ date: TODAY }, { date: YESTERDAY }]);
+    expect(writeButton(WRITING)).toBeDisabled();
+
+    // Back on today, whose re-read still says "no narrative": the landed
+    // answer is what puts the text there — and yesterday's request, still
+    // out, does not make today busy.
+    fireEvent.click(nextDay());
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(writeButton(REWRITE)).toBeEnabled();
+
+    await act(async () => {
+      yesterdayWrite.resolve(
+        jsonResponse(200, {
+          narrative: "Yesterday's own account.",
+          narrativeUpdatedAt: NEW_AT,
+        }),
+      );
+      await yesterdayWrite.promise;
+    });
+    expect(
+      screen.queryByText("Yesterday's own account."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(exactText(NEW_TEXT))).toBeInTheDocument();
+  });
+
+  it("does not show a failure under another day either", async () => {
+    const todayWrite = deferred();
+    route({
+      [READ]: byDate({
+        [TODAY]: ok(summary()),
+        [YESTERDAY]: ok(summary({ date: YESTERDAY })),
+      }),
+      [WRITE]: () => todayWrite.promise,
+    });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(WRITE_UP));
+    fireEvent.click(previousDay());
+    await waitFor(() => {
+      expect(liveRegion()).toHaveTextContent(loaded(YESTERDAY));
+    });
+
+    await act(async () => {
+      todayWrite.resolve(jsonResponse(429, { error: "Too Many Requests" }));
+      await todayWrite.promise;
+    });
+
+    expect(screen.queryByText(RATE_LIMITED)).not.toBeInTheDocument();
+    expect(writeButton(WRITE_UP)).toBeEnabled();
+  });
+
+  it("prefers a re-read's newer narrative over an answer from earlier in the visit", async () => {
+    const newer = "Rewritten somewhere else, later.";
+    const reads = [
+      summary(),
+      summary({
+        narrative: newer,
+        narrativeUpdatedAt: "2026-12-10T19:00:00.000Z",
+      }),
+    ];
+    route({
+      [READ]: byDate({
+        [TODAY]: () =>
+          Promise.resolve(jsonResponse(200, reads.shift() ?? summary())),
+        [YESTERDAY]: ok(summary({ date: YESTERDAY })),
+      }),
+      [WRITE]: ok(written),
+    });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(WRITE_UP));
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+
+    fireEvent.click(previousDay());
+    await waitFor(() => {
+      expect(liveRegion()).toHaveTextContent(loaded(YESTERDAY));
+    });
+    fireEvent.click(nextDay());
+
+    expect(await screen.findByText(newer)).toBeInTheDocument();
+    expect(screen.queryByText(exactText(NEW_TEXT))).not.toBeInTheDocument();
+  });
+
+  it("renders markup and markdown in a narrative as literal text", async () => {
+    const hostile =
+      'A <b>bold</b> claim, <img src=x onerror="alert(1)"> and [a link](https://example.com).';
+    route({
+      [READ]: ok(summary({ narrative: hostile, narrativeUpdatedAt: OLD_AT })),
+    });
+
+    render(<Summary />);
+    await waitForTable();
+
+    const text = screen.getByText(hostile);
+    expect(text.children).toHaveLength(0);
+    expect(document.querySelector("b")).toBeNull();
+    expect(document.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("renders a write-up that arrives with markup as literal text too", async () => {
+    const hostile = "<b>Done</b> and [more](https://example.com)";
+    route({
+      [READ]: ok(summary()),
+      [WRITE]: ok({ narrative: hostile, narrativeUpdatedAt: NEW_AT }),
+    });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(WRITE_UP));
+
+    const text = await screen.findByText(hostile);
+    expect(text.children).toHaveLength(0);
+    expect(document.querySelector("b")).toBeNull();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
+  it("leaves the reviewed mark and the screen's own live region as they were", async () => {
+    route({ [READ]: ok(summary()), [WRITE]: ok(written) });
+
+    render(<Summary />);
+    await waitForTable();
+    fireEvent.click(writeButton(WRITE_UP));
+    expect(await screen.findByText(exactText(NEW_TEXT))).toBeInTheDocument();
+
+    expect(liveRegionCount()).toBe(1);
+    expect(liveRegion()).toHaveTextContent(loaded(TODAY));
+    expect(window.localStorage.getItem("mise:review-nudge:reviewed-day")).toBe(
+      TODAY,
+    );
   });
 });

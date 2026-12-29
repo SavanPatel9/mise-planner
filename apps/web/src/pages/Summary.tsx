@@ -1,8 +1,13 @@
-import type { DaySummaryDto, DaySummaryTaskDto } from "@mise/shared";
+import type {
+  DayNarrativeResponse,
+  DaySummaryDto,
+  DaySummaryTaskDto,
+} from "@mise/shared";
 import { useEffect, useId, useRef, useState } from "react";
 
+import { ApiRequestError } from "../api/client";
 import { getSettings } from "../api/settings";
-import { getDaySummary } from "../api/summary";
+import { getDaySummary, writeDayNarrative } from "../api/summary";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
 import { markDayReviewed } from "../components/reviewNudgeStorage";
 import {
@@ -22,6 +27,23 @@ type LoadState =
   | { status: "loading" }
   | { status: "failed"; date: string }
   | { status: "ready"; date: string; summary: DaySummaryDto };
+
+/**
+ * One day's write-up request, as this visit has seen it. Kept per day, never
+ * as one screen-wide flag, because the picker can move while a request is
+ * out: an answer is filed under the day that asked for it, so it cannot be
+ * drawn under another, and one day being busy leaves every other day's button
+ * alone.
+ */
+interface WriteUp {
+  busy: boolean;
+  /** The line for the last attempt, when it failed. */
+  error: string | null;
+  /** What the last successful request answered with. */
+  result: DayNarrativeResponse | null;
+}
+
+const NO_WRITE_UP: WriteUp = { busy: false, error: null, result: null };
 
 const INTRO =
   "What you planned, what you actually worked, and how each task landed.";
@@ -43,10 +65,23 @@ const FUTURE_DATE_NOTICE = "Future dates aren't available — showing today.";
 const DEFERRED_NOTE =
   "Deferred counts tasks still open with at least one deferral, as of now — not only the ones deferred on this day.";
 
+const WRITE_UP_HEADING = "Write-up";
+const WRITE_UP_BUTTON = "Write up my day";
+const REWRITE_BUTTON = "Rewrite";
+const WRITING_BUTTON = "Writing…";
+const WRITING_NOTICE = "Writing up your day — this takes a few seconds.";
+const WRITE_UP_READY = "Your write-up is ready.";
+const WRITE_FAILED = "Couldn't write up the day. Try again.";
+/** The write-up budget is per user and refills in minutes, not seconds. */
+const WRITE_RATE_LIMITED =
+  "You've asked for several write-ups in a row. Try again in a few minutes.";
+
 const DATE_INPUT_CLASSES =
   "mt-1 rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900";
 const STEP_BUTTON_CLASSES =
   "rounded-md border border-slate-400 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-white";
+const WRITE_BUTTON_CLASSES =
+  "rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900 disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-slate-900";
 const HEAD_CELL_CLASSES =
   "py-2 pr-4 text-xs font-semibold tracking-wide text-slate-700 uppercase";
 
@@ -110,6 +145,65 @@ function isEmptyDay(summary: DaySummaryDto): boolean {
 }
 
 /**
+ * The line for a write-up that did not arrive. A 429 gets its own because
+ * waiting fixes it, and the 409 is the server's own sentence about this day.
+ * Everything else is one fixed line: the API's 502 text can carry a detail
+ * from upstream, which is not for the screen.
+ */
+function writeFailureCopy(error: unknown): string {
+  if (error instanceof ApiRequestError) {
+    if (error.status === 429) {
+      return WRITE_RATE_LIMITED;
+    }
+    if (error.status === 409) {
+      return error.body.error;
+    }
+  }
+
+  return WRITE_FAILED;
+}
+
+/**
+ * The day's write-up: the one the read carried or the one a request on this
+ * visit answered with, whichever was stored later. Both can be present — a
+ * re-read of a day can leave before its write-up is stored and land after —
+ * and ISO instants from the one server order as strings.
+ */
+function currentNarrative(
+  summary: DaySummaryDto,
+  result: DayNarrativeResponse | null,
+): DayNarrativeResponse | null {
+  const stored =
+    summary.narrative !== null && summary.narrativeUpdatedAt !== null
+      ? {
+          narrative: summary.narrative,
+          narrativeUpdatedAt: summary.narrativeUpdatedAt,
+        }
+      : null;
+  if (stored === null || result === null) {
+    return result ?? stored;
+  }
+
+  return stored.narrativeUpdatedAt > result.narrativeUpdatedAt
+    ? stored
+    : result;
+}
+
+/** Browser-locale date and time, the arrangement `DUE_FORMAT` in `TaskRow.tsx` uses. */
+const WRITTEN_AT_FORMAT = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+/** `""` for an unparsable instant, as `formatTimeRange` answers one. */
+function formatWrittenAt(iso: string): string {
+  const instant = new Date(iso);
+  return Number.isNaN(instant.getTime())
+    ? ""
+    : WRITTEN_AT_FORMAT.format(instant);
+}
+
+/**
  * The minutes a full-width bar stands for: the longest of either duration on
  * any row, so the bars compare across rows as well as within one. Never zero —
  * it is a divisor, and a table where nothing has any minutes draws no bars
@@ -131,9 +225,10 @@ function barWidth(minutes: number, scale: number): string {
 
 /**
  * The day in review: the per-task table of planned against actual time, the
- * day's totals, and the way back through earlier days. Read-only — nothing on
- * this screen writes anything to the server; opening today is remembered in
- * this browser, which is what quiets the shell's evening prompt.
+ * day's totals, and the way back through earlier days. The one thing it asks
+ * the server to write is the day's write-up, on a button press; opening today
+ * is remembered in this browser, which is what quiets the shell's evening
+ * prompt.
  */
 export function Summary() {
   // The zone "today" is measured in: the user's stored one, which is the zone
@@ -171,7 +266,17 @@ export function Summary() {
   const dateId = useId();
   const headingId = useId();
   const tableCaptionId = useId();
+  const writeUpHeadingId = useId();
   const dateRef = useRef<HTMLInputElement>(null);
+  const [writeUps, setWriteUps] = useState<
+    Readonly<Record<string, WriteUp | undefined>>
+  >({});
+  // The days with a request out, beside the state that draws them: two presses
+  // in one tick both see the same render, and only a ref can refuse the second.
+  const writingDays = useRef(new Set<string>());
+  const writeRef = useRef<HTMLButtonElement>(null);
+  // The day whose request was out as of the last render, for the refocus below.
+  const lastBusyDay = useRef<string | null>(null);
 
   // Read each render rather than held in state: a tab left open past midnight
   // should let the user onto the day that has just become today. Only the zone
@@ -296,7 +401,67 @@ export function Summary() {
     }
   }, [reviewedDay]);
 
+  /**
+   * Ask for `day`'s write-up. `day` is closed over for the whole request, so
+   * whatever comes back is filed under the day that asked, wherever the picker
+   * is by then.
+   */
+  const requestWriteUp = (day: string) => {
+    if (writingDays.current.has(day)) {
+      return;
+    }
+    writingDays.current.add(day);
+
+    const file = (change: Partial<WriteUp>) => {
+      setWriteUps((current) => ({
+        ...current,
+        [day]: { ...(current[day] ?? NO_WRITE_UP), ...change },
+      }));
+    };
+
+    file({ busy: true, error: null });
+    void (async () => {
+      try {
+        const result = await writeDayNarrative(day);
+        writingDays.current.delete(day);
+        file({ busy: false, result });
+      } catch (caught) {
+        writingDays.current.delete(day);
+        // `result` is left alone: a failed rewrite keeps the text it had.
+        file({ busy: false, error: writeFailureCopy(caught) });
+      }
+    })();
+  };
+
+  const writeUp = (date === null ? undefined : writeUps[date]) ?? NO_WRITE_UP;
+  const busyDay = date !== null && writeUp.busy ? date : null;
+
+  // Disabling the button mid-flight can drop focus to `body`, where nothing
+  // returns it, so it takes focus back once its request settles — only from
+  // `body`/nothing, and only when the request settled on the day still on
+  // screen: a day change also ends "busy here", and is not a reason to pull
+  // focus anywhere.
+  useEffect(() => {
+    const settledHere =
+      lastBusyDay.current !== null &&
+      busyDay === null &&
+      lastBusyDay.current === date;
+    lastBusyDay.current = busyDay;
+    if (!settledHere) {
+      return;
+    }
+
+    const focused = document.activeElement;
+    if (focused === null || focused === document.body) {
+      writeRef.current?.focus();
+    }
+  }, [busyDay, date]);
+
   const summary = load.status === "ready" ? load.summary : null;
+  const narrative =
+    summary === null ? null : currentNarrative(summary, writeUp.result);
+  const writtenAt =
+    narrative === null ? "" : formatWrittenAt(narrative.narrativeUpdatedAt);
   const scale = summary === null ? 1 : barScale(summary.tasks);
 
   return (
@@ -480,6 +645,64 @@ export function Summary() {
 
       {summary !== null && !isEmptyDay(summary) ? (
         <>
+          <div className="mt-6">
+            {narrative !== null ? (
+              <section aria-labelledby={writeUpHeadingId} className="mb-3">
+                <h3
+                  id={writeUpHeadingId}
+                  className="text-sm font-semibold text-slate-900"
+                >
+                  {WRITE_UP_HEADING}
+                </h3>
+                {writtenAt !== "" ? (
+                  <p className="mt-1 text-xs text-slate-600">
+                    Written {writtenAt}
+                  </p>
+                ) : null}
+                {/* Model output, so a text node and nothing more: React
+                    escapes it, and the paragraph breaks are kept by CSS
+                    rather than by turning any of it into markup. */}
+                <p className="mt-2 text-sm whitespace-pre-line text-slate-800">
+                  {narrative.narrative}
+                </p>
+              </section>
+            ) : null}
+            {/* One button for both labels, always at this place in the tree:
+                "Write up my day" turning into "Rewrite" must not replace the
+                element the user is standing on. */}
+            <button
+              ref={writeRef}
+              type="button"
+              onClick={() => {
+                if (date !== null) {
+                  requestWriteUp(date);
+                }
+              }}
+              disabled={writeUp.busy}
+              className={WRITE_BUTTON_CLASSES}
+            >
+              {writeUp.busy
+                ? WRITING_BUTTON
+                : narrative !== null
+                  ? REWRITE_BUTTON
+                  : WRITE_UP_BUTTON}
+            </button>
+            {/* Named, because the screen has a live region of its own above;
+                here with the day's content and empty until a press, so what
+                it comes to say is a change inside a region already there. */}
+            <div role="status" aria-label={WRITE_UP_HEADING}>
+              {writeUp.busy ? (
+                <p className="mt-2 text-sm text-slate-600">{WRITING_NOTICE}</p>
+              ) : writeUp.error !== null ? (
+                <p className={`mt-3 ${ALERT_CLASSES}`}>{writeUp.error}</p>
+              ) : writeUp.result !== null ? (
+                // The text itself is on screen above; reading all of it out
+                // unasked would be the opposite of polite.
+                <p className="sr-only">{WRITE_UP_READY}</p>
+              ) : null}
+            </div>
+          </div>
+
           {/* Four columns of durations and a title do not fit a phone: the
               table scrolls sideways inside this box rather than pushing the
               rest of the page out with it. `tabIndex={0}` puts the scroller
