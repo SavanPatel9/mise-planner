@@ -637,7 +637,10 @@ describe("Focus start", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Task 1,/ }));
 
     expect(screen.getByRole("button", { name: /^Task 21$/ })).toBeEnabled();
-  });
+    // Twenty role queries over a 21-row list is this file's slowest test by
+    // far: it runs in about a second alone and past the default 5s when the
+    // machine is loaded, which is a property of the machine, not of the picker.
+  }, 20_000);
 
   it("moves focus onto the running session once the start lands", async () => {
     const started = session({

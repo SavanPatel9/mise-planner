@@ -270,7 +270,12 @@ describe("Summary load", () => {
     expect(screen.queryByText(NOTHING_HERE)).not.toBeInTheDocument();
     // The screen opens on today, named rather than left to the route's default.
     await dayReady();
-    expect(requestedUrls()).toEqual([`${SUMMARY}?date=${TODAY}`]);
+    // Waited for, not read at once: the day's input is enabled by the render
+    // that learns the day, and the read goes out in the effect after it — under
+    // load `dayReady` can return between the two.
+    await waitFor(() => {
+      expect(requestedUrls()).toEqual([`${SUMMARY}?date=${TODAY}`]);
+    });
     expect(
       within(screen.getByRole("status")).getByText(LOADING),
     ).toBeInTheDocument();
