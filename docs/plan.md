@@ -1117,7 +1117,7 @@ T1→T4; T3 and T4's web half could later run parallel to API work if split.
 
 ---
 
-## M9 — Daily-use polish (backlog B1 and B5 plus M8 carry-overs; drafted and task list approved by Savan 2026-12-28)
+## M9 — Daily-use polish (backlog B1 and B5 plus M8 carry-overs; drafted and task list approved by Savan 2026-12-28; all four tasks merged 2026-12-29, live checks and deploy pending)
 
 Small, mostly-web tasks that protect segment accuracy and smooth the daily
 loop. No schema change is expected in any of them; a task that turns out to
@@ -1159,7 +1159,9 @@ both edit `Focus.tsx`, so run those two sequentially.
     - Summary does not fetch on every keystroke of a partially typed date: only a complete, valid date triggers a read (M7-T2 follow-up).
     - The converted-delete notice on Tasks is announced reliably: its status region is present before the message is inserted, without colliding with the app shell's status region in tests (M8-T1 deviation 5).
 
-- [ ] **M9-T4 — Auto-closed session notice [dispatch: paste]**
+- [x] **M9-T4 — Auto-closed session notice [dispatch: paste]** — done 2026-12-29, merged to main as `badc98d` (fast-forward). Gate on main, one clean run: typecheck, lint, format and build clean; API 1149 and web 514 tests green. No schema change. **Live check not yet run** (needs a session left running overnight).
+  - built: `GET /api/sessions/last-auto-closed` → 204, or 200 `AutoClosedSessionDto { id, plannedMin, startedAt, endedAt, tasks: { taskId, title }[] }` for the latest ended session when every outcome is null; Focus's picker shows "Your last session was closed automatically because it was left running.", the titles and "Recorded as ending <date, time>." with Dismiss; acknowledged in `localStorage` under `mise.focus.autoClosedAck` on Dismiss or when a new session starts.
+  - deviations / to know: after a dead-session 409 the "wrapped up somewhere else" line now waits for this read to settle, so a screen reader is not told the wrong explanation first (the picker itself does not wait); an ended session with no task rows answers 204; if the 409'd session was already acknowledged on the device, the "wrapped up" line shows instead of the notice; the new route is answered 204 by default in `Focus.test.tsx`'s `route()` helper.
   - depends-on: M9-T1 (both edit `Focus.tsx`)
   - files: `apps/api/src/services/sessions.ts` (one read) + route + shared type, `apps/web/src/pages/Focus.tsx`, tests
   - decision (Savan, 2026-12-28): notice only — no late outcome entry.
