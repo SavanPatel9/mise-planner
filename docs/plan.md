@@ -1143,7 +1143,7 @@ both edit `Focus.tsx`, so run those two sequentially.
   - decision (Savan, 2026-12-28, by default): "morning" means the first visit of the local day with no dump yet — no clock threshold.
   - accept:
     - The API exposes whether the user has saved a brain-dump today (a `DUMP`-source task created within the user's local day, via `localDayStart`), scoped by `userId`.
-    - On load, the shell lands on Capture when that is false and on Today otherwise. An open session still wins: the shell goes to Focus as it does now.
+    - On load, the shell lands on Capture when that is false and on Today otherwise. An open session changes nothing: the shell does not redirect to Focus today and this task does not add that (corrected 2026-12-29; the draft wrongly said it did).
     - Always skippable: navigating away sticks for the rest of that browser session, and nothing forces a dump. A failed read falls back to Today.
     - Dumps remain possible at any time.
 
