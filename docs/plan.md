@@ -1149,7 +1149,9 @@ both edit `Focus.tsx`, so run those two sequentially.
     - Always skippable: navigating away sticks for the rest of that browser session, and nothing forces a dump. A failed read falls back to Today.
     - Dumps remain possible at any time.
 
-- [ ] **M9-T3 — M8 carry-overs [dispatch: paste]**
+- [x] **M9-T3 — M8 carry-overs [dispatch: paste]** — done 2026-12-29, merged to main as `51c169e` (fast-forward). Gate on main, one clean run: typecheck, lint and format clean; API 1138 and web 499 tests green. The master confirmed the new Santiago tests fail against the previous `googleCalendar.ts` (2 of 3; the fall-back day was already right). **Live check not yet run** — fix 2 in particular, whose draft-input handling is reasoned from React's controlled-input behaviour and has not been seen in a browser.
+  - added to scope (master, 2026-12-29): `app.test.ts`'s rate-limit budget test got a 20s timeout, after it timed out under load during M8 and M9 integration.
+  - deviations: a typed year below 1000 counts as incomplete (a date input reports each year digit as a complete date); typing into the month or day segment can still pass through one complete earlier date and cause one extra read; `Summary.tsx` gained a draft value and a blur reset so ignored keystrokes are not overwritten; the Tasks status region (named "Task updates") mounts once the list has loaded; six `App.test.tsx` lookups moved to a `shellStatus()` helper and three `Tasks.test.tsx` delete tests look the region up by name.
   - depends-on: —
   - files: `apps/api/src/services/googleCalendar.ts`, `apps/web/src/pages/Summary.tsx`, `apps/web/src/pages/Tasks.tsx`, tests
   - accept:
