@@ -1117,7 +1117,7 @@ T1→T4; T3 and T4's web half could later run parallel to API work if split.
 
 ---
 
-## M9 — Daily-use polish (backlog B1 and B5 plus M8 carry-overs; drafted and task list approved by Savan 2026-12-28; all four tasks merged 2026-12-29, live checks and deploy pending)
+## M9 — Daily-use polish (backlog B1 and B5 plus M8 carry-overs; drafted and task list approved by Savan 2026-12-28; all four tasks merged 2026-12-29; deployed to production 2026-12-29 at `a390d4d` — build READY, "No pending migrations to apply.", `/api/health` 200, every other `/api` path including the new `/api/dump/today` and `/api/sessions/last-auto-closed` 401 unauthenticated, web root 200; live checks pending)
 
 Small, mostly-web tasks that protect segment accuracy and smooth the daily
 loop. No schema change is expected in any of them; a task that turns out to
