@@ -110,6 +110,13 @@ const addButton = () => screen.getByRole("button", { name: /add task/i });
 /** Resolves once `GET /api/tasks` has landed and the groups are on screen. */
 const waitForList = () => screen.findByRole("heading", { name: /to do/i });
 
+/**
+ * The region a converted delete is announced in, by its accessible name —
+ * `Tasks` is rendered alone here, but inside the app the shell holds a status
+ * region too, and the name is what tells them apart.
+ */
+const deleteNotice = () => screen.getByRole("status", { name: "Task updates" });
+
 /** Every request this test issued matching `method` + `path`, in order. */
 const callsTo = (method: string, path: string) =>
   fetchMock.mock.calls.filter(
@@ -677,7 +684,7 @@ describe("Tasks delete", () => {
       expect(group(/to do/i).getByText("No tasks.")).toBeInTheDocument();
     });
     expect(screen.queryByText("Old prep list")).not.toBeInTheDocument();
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(deleteNotice()).toBeEmptyDOMElement();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: /dropped/i }),
@@ -700,6 +707,11 @@ describe("Tasks delete", () => {
     render(<Tasks />);
     await waitForList();
 
+    // The region was there, and empty, before there was anything to say: a
+    // live region that arrives already filled is not reliably announced.
+    const region = deleteNotice();
+    expect(region).toBeEmptyDOMElement();
+
     fireEvent.click(
       screen.getByRole("button", { name: 'Delete "Old prep list"' }),
     );
@@ -707,11 +719,14 @@ describe("Tasks delete", () => {
       screen.getByRole("button", { name: 'Confirm deleting "Old prep list"' }),
     );
 
-    // A polite notice in the status region — not the error banner, which
-    // stays out of it: nothing failed.
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      /focus-session history.*moved to dropped instead of deleted/i,
-    );
+    // A polite notice in that same status region — not the error banner,
+    // which stays out of it: nothing failed.
+    await waitFor(() => {
+      expect(region).toHaveTextContent(
+        /focus-session history.*moved to dropped instead of deleted/i,
+      );
+    });
+    expect(deleteNotice()).toBe(region);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 
     // The row left its group and is behind the Dropped toggle.
@@ -748,7 +763,9 @@ describe("Tasks delete", () => {
       /couldn't delete the task/i,
     );
     expect(group(/to do/i).getByText("Old prep list")).toBeInTheDocument();
-    // A failure is the error banner's to report; the notice slot is silent.
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    // A failure is the error banner's to report: the notice region is silent,
+    // and the banner is not inside it.
+    expect(deleteNotice()).toBeEmptyDOMElement();
+    expect(deleteNotice()).not.toContainElement(screen.getByRole("alert"));
   });
 });

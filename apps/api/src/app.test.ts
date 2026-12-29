@@ -565,6 +565,8 @@ describe("createApp", () => {
       // And still only `/api`: nothing outside it is metered.
       const outside = await request(app).get("/not-even-api");
       expect(outside.status).toBe(404);
-    });
+      // One request per unit of the whole budget, in sequence: quick alone, but
+      // past the default 5s when the machine is loaded.
+    }, 20_000);
   });
 });

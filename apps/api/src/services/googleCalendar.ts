@@ -22,7 +22,11 @@ import { z } from "zod";
 
 import { requireEnv } from "../env.js";
 import { AppError } from "../errors.js";
-import { resolvableZoneOrDefault, zonedTimeToUtc } from "../timezone.js";
+import {
+  localDayStart,
+  resolvableZoneOrDefault,
+  zonedTimeToUtc,
+} from "../timezone.js";
 import {
   getGoogleTokens,
   upsertGoogleIntegration,
@@ -403,10 +407,15 @@ function isAllDay(start: Date, end: Date): boolean {
 }
 
 /**
- * One all-day period moved onto the user's own midnights, or the same fixed
- * error an unparsable period gets.
+ * One all-day period moved onto the user's own days, or the same fixed error an
+ * unparsable period gets.
  *
- * The throw is why this is a function. `zonedTimeToUtc` asks ICU for a zone's
+ * Both ends are `localDayStart`, the boundary every other day window is built
+ * from, rather than a bare local midnight: where the zone springs forward *at*
+ * midnight that instant does not exist, and resolving it anyway lands an hour
+ * into the previous day.
+ *
+ * The throw is why this is a function. `localDayStart` asks ICU for a zone's
  * offset at an instant, and an instant within a day of the far ends of the
  * representable range — `-271821-04-20`, `+275760-09-13`, both of which parse
  * as valid `Date`s and so pass the `NaN` guard below — pushes that arithmetic
@@ -422,8 +431,8 @@ function reanchorAllDay(
 ): TimeInterval {
   try {
     return {
-      start: zonedTimeToUtc(start, 0, 0, timeZone),
-      end: zonedTimeToUtc(end, 0, 0, timeZone),
+      start: localDayStart(start, timeZone),
+      end: localDayStart(end, timeZone),
     };
   } catch {
     throw upstreamError("unparsable period", false);

@@ -188,6 +188,26 @@ const signInLink = () =>
 const signOutButton = () => screen.getByRole("button", { name: /sign out/i });
 
 /**
+ * The signed-in shell's own status region, which is the one outside `main`:
+ * the screens inside it keep live regions of their own (the task list's is
+ * always present), so a lookup by role alone finds more than one. Throws on
+ * anything but exactly one, like `getByRole`.
+ */
+function shellStatus(): HTMLElement {
+  const regions = screen
+    .getAllByRole("status")
+    .filter((region) => region.closest("main") === null);
+  const [only] = regions;
+  if (only === undefined || regions.length !== 1) {
+    throw new Error(
+      `expected one shell status region, found ${String(regions.length)}`,
+    );
+  }
+
+  return only;
+}
+
+/**
  * Stripping `?authError=` happens in a mount effect and changes no DOM, so a
  * query that resolved on the render before React flushed passive effects can
  * still see the flag. Polled rather than read once, or the assertion races.
@@ -425,9 +445,9 @@ describe("App sign-out", () => {
 
     // A 500 is `req.logout()`'s callback erroring: the session may have
     // survived, so the only honest answer is "that didn't work, try again".
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      SIGN_OUT_FAILED,
-    );
+    await waitFor(() => {
+      expect(shellStatus()).toHaveTextContent(SIGN_OUT_FAILED);
+    });
     expectStillSignedIn();
     // The flag has to be released or the retry it just offered is unclickable.
     expect(signOutButton()).toBeEnabled();
@@ -445,9 +465,9 @@ describe("App sign-out", () => {
     // The limiter answers before the route runs, so nothing touched the
     // session: reading this as a successful sign-out would strand a live
     // session behind a sign-in screen.
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      SIGN_OUT_FAILED,
-    );
+    await waitFor(() => {
+      expect(shellStatus()).toHaveTextContent(SIGN_OUT_FAILED);
+    });
     expectStillSignedIn();
     expect(signOutButton()).toBeEnabled();
   });
@@ -511,9 +531,9 @@ describe("App sign-out", () => {
     // The request was attempted and rejected at the network level, so the
     // cookie and its server session are both still live: showing sign-in here
     // would claim a session was destroyed that a reload would restore.
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      SIGN_OUT_FAILED,
-    );
+    await waitFor(() => {
+      expect(shellStatus()).toHaveTextContent(SIGN_OUT_FAILED);
+    });
     expect(screen.getByText("Chef · chef@example.com")).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /sign out/i }),
@@ -540,7 +560,7 @@ describe("App sign-out", () => {
     const retry = deferred();
     route({ [ME]: ok(USER), [LOGOUT]: () => retry.promise });
     fireEvent.click(button);
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(shellStatus()).toBeEmptyDOMElement();
 
     await act(async () => {
       retry.resolve(new Response(null, { status: 204 }));
@@ -1174,7 +1194,7 @@ describe("App shell navigation", () => {
 
     // Detection failing first must not stop the screen from loading, nor
     // leave its own notice behind on the way in.
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(shellStatus()).toBeEmptyDOMElement();
     fireEvent.click(settingsToggle());
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -1218,7 +1238,7 @@ describe("App shell navigation", () => {
     expect(
       await screen.findByRole("heading", { name: /to do/i }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(shellStatus()).toBeEmptyDOMElement();
   });
 
   it("reads no settings at all for a signed-out visitor", async () => {

@@ -776,6 +776,97 @@ describe("Summary date picker", () => {
     expect(dayInput()).toHaveValue("2026-12-01");
   });
 
+  it("reads once for a typed date, not once per keystroke", async () => {
+    route({ [READ]: byDate(DAYS) });
+
+    render(<Summary />);
+    await screen.findByText("Write spec");
+
+    // What a date input reports as "2026" is typed into its year segment over
+    // a picker already on 1 December: each digit arrives as a finished value.
+    fireEvent.change(dayInput(), { target: { value: "2026-12-01" } });
+    expect(await screen.findByText("Stocktake")).toBeInTheDocument();
+    fetchMock.mockClear();
+
+    for (const partial of ["0002-12-09", "0020-12-09", "0202-12-09"]) {
+      fireEvent.change(dayInput(), { target: { value: partial } });
+
+      // The picker shows what was typed; the day on screen has not moved.
+      expect(dayInput()).toHaveValue(partial);
+      expect(screen.getByText("Stocktake")).toBeInTheDocument();
+      expect(liveRegion()).toHaveTextContent(loaded("2026-12-01"));
+    }
+    expect(requestedDates()).toEqual([]);
+
+    fireEvent.change(dayInput(), { target: { value: YESTERDAY } });
+
+    expect(await screen.findByText("Prep service")).toBeInTheDocument();
+    expect(requestedDates()).toEqual([YESTERDAY]);
+    expect(dayInput()).toHaveValue(YESTERDAY);
+  });
+
+  it("asks for nothing when the date typed is not one the calendar has", async () => {
+    route({ [READ]: byDate(DAYS) });
+
+    render(<Summary />);
+    await screen.findByText("Write spec");
+
+    // jsdom, like a browser, sanitizes an impossible date to the empty string
+    // before the change handler sees it; either way it must not be read.
+    fireEvent.change(dayInput(), { target: { value: "2026-02-30" } });
+
+    expect(requestedDates()).toEqual([TODAY]);
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(screen.getByText("Write spec")).toBeInTheDocument();
+  });
+
+  it("puts the day on screen back in a picker left half-typed", async () => {
+    route({ [READ]: byDate(DAYS) });
+
+    render(<Summary />);
+    await screen.findByText("Write spec");
+
+    fireEvent.change(dayInput(), { target: { value: "0002-12-10" } });
+    expect(dayInput()).toHaveValue("0002-12-10");
+
+    fireEvent.blur(dayInput());
+
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(requestedDates()).toEqual([TODAY]);
+  });
+
+  it("steps from the day on screen when an arrow follows a half-typed date", async () => {
+    route({ [READ]: byDate(DAYS) });
+
+    render(<Summary />);
+    await screen.findByText("Write spec");
+
+    fireEvent.change(dayInput(), { target: { value: "0002-12-10" } });
+    fireEvent.click(previousDay());
+
+    expect(await screen.findByText("Prep service")).toBeInTheDocument();
+    expect(dayInput()).toHaveValue(YESTERDAY);
+    expect(requestedDates()).toEqual([TODAY, YESTERDAY]);
+  });
+
+  it("clamps a future year once it is fully typed, not on the way there", async () => {
+    route({ [READ]: byDate(DAYS) });
+
+    render(<Summary />);
+    await screen.findByText("Write spec");
+
+    for (const partial of ["0002-12-10", "0020-12-10", "0202-12-10"]) {
+      fireEvent.change(dayInput(), { target: { value: partial } });
+    }
+    expect(liveRegion()).not.toHaveTextContent(FUTURE_DATE_NOTICE);
+
+    fireEvent.change(dayInput(), { target: { value: "2027-12-10" } });
+
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(liveRegion()).toHaveTextContent(FUTURE_DATE_NOTICE);
+    expect(requestedDates()).toEqual([TODAY]);
+  });
+
   it("steps a day back and forward again with the arrows", async () => {
     route({ [READ]: byDate(DAYS) });
 

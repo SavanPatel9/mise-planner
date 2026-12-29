@@ -101,6 +101,7 @@ const SECRETS = [
 
 const CHICAGO = "America/Chicago";
 const TOKYO = "Asia/Tokyo";
+const SANTIAGO = "America/Santiago";
 const SCOPE_STRING = `openid email profile ${CALENDAR_READONLY_SCOPE}`;
 /** A grant that signed in but no longer reads a calendar. */
 const NARROW_SCOPE_STRING = "openid email profile";
@@ -1207,6 +1208,67 @@ describe("getBusyIntervals normalizing all-day events", () => {
     expect(isoPairs(await getBusyIntervals(USER_ID, RANGE, deps))).toEqual([
       pair("2026-06-10T00:00:00.000Z", "2026-06-11T00:00:00.000Z"),
     ]);
+  });
+
+  // America/Santiago springs forward *at* midnight: on 2026-09-06 the clock
+  // goes from 23:59:59 (-04) straight to 01:00 (-03), so local 00:00 does not
+  // exist and the day begins at 04:00Z.
+  it("starts an all-day event at the first instant of a day whose midnight is skipped", async () => {
+    const { deps, http } = await setup({ timezone: SANTIAGO });
+    http.onFreeBusy(
+      freeBusyResponse([
+        period("2026-09-06T00:00:00Z", "2026-09-07T00:00:00Z"),
+      ]),
+    );
+
+    const intervals = await getBusyIntervals(USER_ID, RANGE, deps);
+
+    // Not 03:00Z, which is 23:00 on the 5th: an hour of the day before.
+    expect(isoPairs(intervals)).toEqual([
+      pair("2026-09-06T04:00:00.000Z", "2026-09-07T03:00:00.000Z"),
+    ]);
+    expect(durationMs(firstInterval(intervals))).toBe(23 * HOUR_MS);
+  });
+
+  it("covers all 25 hours of a fall-back day", async () => {
+    const { deps, http } = await setup({ timezone: SANTIAGO });
+    http.onFreeBusy(
+      freeBusyResponse([
+        // Santiago repeats 23:00–24:00 on 2026-04-04.
+        period("2026-04-04T00:00:00Z", "2026-04-05T00:00:00Z"),
+      ]),
+    );
+
+    const intervals = await getBusyIntervals(USER_ID, RANGE, deps);
+
+    expect(isoPairs(intervals)).toEqual([
+      pair("2026-04-04T03:00:00.000Z", "2026-04-05T04:00:00.000Z"),
+    ]);
+    expect(durationMs(firstInterval(intervals))).toBe(25 * HOUR_MS);
+  });
+
+  it("leaves no gap in a multi-day all-day span across a skipped midnight", async () => {
+    const { deps, http } = await setup({ timezone: SANTIAGO });
+    http.onFreeBusy(
+      freeBusyResponse([
+        period("2026-09-05T00:00:00Z", "2026-09-08T00:00:00Z"),
+        // The same three days as single events, which must tile the span.
+        period("2026-09-05T00:00:00Z", "2026-09-06T00:00:00Z"),
+        period("2026-09-06T00:00:00Z", "2026-09-07T00:00:00Z"),
+        period("2026-09-07T00:00:00Z", "2026-09-08T00:00:00Z"),
+      ]),
+    );
+
+    const intervals = await getBusyIntervals(USER_ID, RANGE, deps);
+
+    expect(isoPairs(intervals)).toEqual([
+      pair("2026-09-05T04:00:00.000Z", "2026-09-08T03:00:00.000Z"),
+      pair("2026-09-05T04:00:00.000Z", "2026-09-06T04:00:00.000Z"),
+      pair("2026-09-06T04:00:00.000Z", "2026-09-07T03:00:00.000Z"),
+      pair("2026-09-07T03:00:00.000Z", "2026-09-08T03:00:00.000Z"),
+    ]);
+    // Three local days with one hour skipped, not three days minus an offset.
+    expect(durationMs(firstInterval(intervals))).toBe(71 * HOUR_MS);
   });
 
   it("keeps a timed event that crosses UTC midnight verbatim", async () => {

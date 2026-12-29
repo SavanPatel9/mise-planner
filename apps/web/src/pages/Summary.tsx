@@ -49,6 +49,32 @@ const STEP_BUTTON_CLASSES =
 const HEAD_CELL_CLASSES =
   "py-2 pr-4 text-xs font-semibold tracking-wide text-slate-700 uppercase";
 
+/** `YYYY-MM-DD`, the shape a date input hands over. */
+const DAY_KEY = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/**
+ * Whether the picker holds a whole day rather than one still being typed: a
+ * `YYYY-MM-DD` that names a real calendar date, with a year of four digits.
+ *
+ * The year rule is what stops a read per keystroke. A date input reports every
+ * digit typed into its year segment as a finished value, padded with zeros —
+ * `0002-`, `0020-`, `0202-`, then `2026-` — and each of those is a real date
+ * as far as the calendar goes. A year below 1000 is a year not yet typed.
+ */
+function isCompleteDay(value: string): boolean {
+  const match = DAY_KEY.exec(value);
+  if (match === null || Number(match[1]) < 1000) {
+    return false;
+  }
+
+  // Out-of-range parts roll over, so a day that survives the round trip is one
+  // the calendar has: 30 February comes back as 2 March.
+  const parsed = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])),
+  );
+  return parsed.toISOString().slice(0, 10) === value;
+}
+
 /**
  * What the live region says once a day's read lands. Names the day in the same
  * key the picker holds, so an announcement that arrives after the user has
@@ -118,6 +144,12 @@ export function Summary() {
   // today, which is also the latest day there is anything to review.
   const [date, setDate] = useState<string | null>(null);
   const [read, setRead] = useState<LoadState>({ status: "loading" });
+  // What the picker shows while it holds a day still being typed, which is not
+  // the day on screen. Held apart from `date` because the input is controlled:
+  // with nowhere to keep a half-typed value, React would write the day on
+  // screen back over it after every keystroke and the year could never be
+  // finished. `null` whenever the picker and the screen agree.
+  const [draft, setDraft] = useState<string | null>(null);
   // A future-date clamp that lands back on the day already on screen — never
   // derived from `load`, which has nothing to say about a day that never
   // changed. Cleared the next time the day actually moves, or when the read
@@ -187,6 +219,9 @@ export function Summary() {
    * handler, and the usual case returns `current` unchanged.
    */
   const goToDay = (next: string) => {
+    // Any move settles what the picker shows, including one that lands on the
+    // day already on screen.
+    setDraft(null);
     // Already the day on screen: nothing to move to and nothing to refetch.
     // Falling through would still reset a settled read to "loading" even
     // though `setDate` is a no-op, leaving a spinner the fetch effect (keyed
@@ -279,7 +314,7 @@ export function Summary() {
             ref={dateRef}
             id={dateId}
             type="date"
-            value={date ?? ""}
+            value={draft ?? date ?? ""}
             disabled={date === null}
             // No lower bound: how far back the records go is not this screen's
             // to guess, and a day before them is simply an empty one.
@@ -289,6 +324,13 @@ export function Summary() {
               // A cleared input names no day: the picker keeps the one it was
               // on rather than asking the API for nothing.
               if (entered === "") {
+                setDraft(null);
+                return;
+              }
+              // A day still being typed is shown, not read: the day on screen
+              // stays until the picker holds a whole one.
+              if (!isCompleteDay(entered)) {
+                setDraft(entered);
                 return;
               }
               // `max` only binds the calendar's own cells and the stepper; a
@@ -315,6 +357,10 @@ export function Summary() {
                 return;
               }
               goToDay(entered);
+            }}
+            // A day abandoned half-typed goes back to the one on screen.
+            onBlur={() => {
+              setDraft(null);
             }}
             className={DATE_INPUT_CLASSES}
           />

@@ -20,6 +20,8 @@ const UPDATE_FAILED = "Couldn't save that change. Please try again.";
 const DELETE_FAILED = "Couldn't delete the task. Please try again.";
 const DELETE_CONVERTED =
   "This task has focus-session history, so it was moved to Dropped instead of deleted.";
+/** The accessible name of the region that notice is announced in. */
+const DELETE_NOTICE_LABEL = "Task updates";
 const RATE_LIMITED =
   "Too many requests right now — give it a moment and try again.";
 const INVALID_DUE = "Enter a valid date and time.";
@@ -599,18 +601,19 @@ export function Tasks() {
             </p>
           ) : null}
 
-          {/* Mounted with its message, like the alert above, rather than kept
-              as an empty live region: the app shell already holds the one
-              always-present status region, and a second would be
-              indistinguishable from it by role. */}
-          {deleteNotice !== null ? (
-            <p
-              role="status"
-              className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700"
-            >
-              {deleteNotice}
-            </p>
-          ) : null}
+          {/* Always here, empty until there is something to say: a screen
+              reader announces a change inside a live region, not the arrival
+              of one already carrying its text. The wrapper has no box of its
+              own, so an empty one takes no room; the message brings its own
+              margin and border with it. Named, because the app shell holds a
+              status region too and the two are otherwise alike by role. */}
+          <div role="status" aria-label={DELETE_NOTICE_LABEL}>
+            {deleteNotice !== null ? (
+              <p className="mt-4 rounded-md border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">
+                {deleteNotice}
+              </p>
+            ) : null}
+          </div>
 
           {GROUPS.map((group) => {
             const groupTasks = tasks.filter(
