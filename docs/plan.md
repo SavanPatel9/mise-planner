@@ -1137,7 +1137,9 @@ both edit `Focus.tsx`, so run those two sequentially.
     - A keyboard shortcut switches tasks without the mouse (number keys 1–9 in list order), ignored while focus is in a text field or the end dialog; the shortcut is discoverable in the task list's text.
     - Announced politely to screen readers; focus is not stolen from what the user is doing.
 
-- [ ] **M9-T2 — Morning default to Dump (B5) [dispatch: paste]**
+- [x] **M9-T2 — Morning default to Dump (B5) [dispatch: paste]** — done 2026-12-29, merged to main as `94be7ef` (fast-forward). Gate on main: typecheck, lint and format clean; API 1135 and web 494 tests green (`app.test.ts`'s rate-limit budget test timed out once under load in the full run and passes 3/3 alone). No schema change. **Live check not yet run.**
+  - built: `GET /api/dump/today` → `{ dumpedToday }` on the dump router (gated, rolled over, not behind the parse limiter), backed by `hasDumpedToday` in `services/tasks.ts`; `AppShell` holds the view undecided behind a spinner until the read, its failure or a 2-second cap settles it, and never moves focus for that opening decision.
+  - deviations / to know: any nav click, Capture included, counts as choosing a view — remembered in `sessionStorage` as `mise:view-chosen:YYYY-MM-DD`, after which a reload that day opens on Today without the read; that key uses the browser's calendar day while the API uses the stored zone's, so around midnight with differing zones there can be one extra or one missed redirect; one existing App test now waits for the task list explicitly.
   - depends-on: —
   - files: `apps/web/src/App.tsx`, `apps/api/src/routes/settings.ts` or `routes/dump.ts` + service (one read), `packages/shared`, tests
   - decision (Savan, 2026-12-28, by default): "morning" means the first visit of the local day with no dump yet — no clock threshold.
