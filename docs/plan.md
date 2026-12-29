@@ -1174,7 +1174,11 @@ both edit `Focus.tsx`, so run those two sequentially.
 
 Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an in-app nudge only for now (no cron, no email, no browser notification — may expand later); it appears from a fixed 6 pm in the stored timezone; the narrative is written on a button press, one Claude call, stored.
 
-- [ ] **M10-T1 — Evening review nudge [dispatch: paste]**
+- [x] **M10-T1 — Evening review nudge [dispatch: paste]** — done 2026-12-29, merged to main as `6954e14` (fast-forward). Gate on main, one clean run: typecheck, lint, format and build clean; API 1149 and web 544 tests green. No API or schema change. **Live check not yet run.**
+  - built: `ReviewNudge.tsx` mounted in `AppShell` between the header's status region and `main`, driven by `isReviewEvening` in `reviewNudgeClock.ts` (`REVIEW_NUDGE_FROM_HOUR = 18`), re-read every 60 seconds and when the tab becomes visible; copy "Ready to review your day?" with "Open Summary" and "Not now"; status region named "Review reminder"; `localStorage` keys `mise:review-nudge:reviewed-day` and `mise:review-nudge:dismissed-day`, each holding one `YYYY-MM-DD`, in `reviewNudgeStorage.ts`; Summary writes the reviewed mark when today's read has landed.
+  - added to scope (master): the `Plan.test.tsx` focus assertion that failed a commit gate under load was a real race (focus moves in a passive effect) and now waits; `Plan.tsx` untouched.
+  - deviations / to know: the prompt sits in normal flow, so the page shifts down by its height when it arrives (covers nothing; Savan to say if he wants the space reserved or an overlay); the shell makes a second `GET /api/settings` on mount, and on a first sign-in still detecting its zone 18:00 can be measured in the old zone until a reload; Summary writes no reviewed mark when it fell back to the browser's day; with storage that throws, a Summary visit is not remembered; `shellStatus()` now skips status regions carrying an `aria-label`; `App.test.tsx` pins `Date` to 09:00 UTC.
+  - handoff: M10-T3 — `Summary.tsx` now has the reviewed-mark effect keyed on `load.status === "ready"` and `load.date === today`.
   - depends-on: none
   - files: `apps/web/src/App.tsx` (shell), a small clock helper + component, `apps/web/src/pages/Summary.tsx` (marks the day reviewed), tests. No API or schema change.
   - accept:
