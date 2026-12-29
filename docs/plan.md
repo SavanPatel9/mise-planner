@@ -1170,7 +1170,7 @@ both edit `Focus.tsx`, so run those two sequentially.
     - Focus's picker shows once, per such session: "Your last session was closed automatically because it was left running." with the task titles and the recorded end time. Dismissing it, or starting a new session, clears it for good on that device (remembered client-side by session id; no schema change).
     - Nothing about the closed session is editable from the notice.
 
-## M10 — End-of-day prompt (backlog B4; drafted 2026-12-29 from Savan's decisions; task list awaiting his approval)
+## M10 — End-of-day prompt (backlog B4; drafted 2026-12-29 from Savan's decisions; task list approved by Savan 2026-12-29)
 
 Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an in-app nudge only for now (no cron, no email, no browser notification — may expand later); it appears from a fixed 6 pm in the stored timezone; the narrative is written on a button press, one Claude call, stored.
 
