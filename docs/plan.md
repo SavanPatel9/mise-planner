@@ -937,7 +937,7 @@ accountEmail)`; it returns scopes as full-URL `string[]` for membership
 
 ## Post-MVP backlog — findings from live use (Savan, 2026-12; not yet planned)
 
-**B1 and B5 are planned as M9 below (2026-12-28); B2–B4 are still unplanned.**
+**B1 and B5 were built as M9 below; B4 is drafted as M10 (2026-12-29); B2 and B3 are still unplanned.**
 Candidate work from multi-day daily-driver use, recorded at milestone/idea
 level only. Needs a planning round and Savan's approval before any breakdown.
 None are MVP defects — the full loop verified clean in live use.
@@ -1169,6 +1169,39 @@ both edit `Focus.tsx`, so run those two sequentially.
     - The API can report the user's most recent ended session when it was closed automatically (ended with every outcome null), scoped by `userId`; a session the user ended is never reported.
     - Focus's picker shows once, per such session: "Your last session was closed automatically because it was left running." with the task titles and the recorded end time. Dismissing it, or starting a new session, clears it for good on that device (remembered client-side by session id; no schema change).
     - Nothing about the closed session is editable from the notice.
+
+## M10 — End-of-day prompt (backlog B4; drafted 2026-12-29 from Savan's decisions; task list awaiting his approval)
+
+Decisions (Savan, 2026-12-29): reminder **and** AI narrative; the reminder is an in-app nudge only for now (no cron, no email, no browser notification — may expand later); it appears from a fixed 6 pm in the stored timezone; the narrative is written on a button press, one Claude call, stored.
+
+- [ ] **M10-T1 — Evening review nudge [dispatch: paste]**
+  - depends-on: none
+  - files: `apps/web/src/App.tsx` (shell), a small clock helper + component, `apps/web/src/pages/Summary.tsx` (marks the day reviewed), tests. No API or schema change.
+  - accept:
+    - From 18:00 in the stored timezone (the zone `GET /api/settings` returns, as Summary already uses), a signed-in shell shows one unobtrusive, dismissible prompt to review the day, with a control that opens Summary on today.
+    - It is not shown before 18:00, on the Summary screen itself, once today's Summary has been opened, or once dismissed — remembered per local day in `localStorage`, so it returns the next evening and never the same evening.
+    - It appears without a reload when 18:00 passes with the app open, derived from the clock (no drifting timers), and it never interrupts a running focus session's controls or steals focus.
+    - Announced politely through a status region that exists before its text; nothing relies on colour alone.
+    - A failed settings read shows no prompt.
+
+- [ ] **M10-T2 — Day narrative: storage and generation API [dispatch: paste] [migration]**
+  - depends-on: none (independent of T1)
+  - files: `apps/db/prisma/schema.prisma` + one migration (new `DaySummary` model: `userId`, `day` as a date, `narrative`, timestamps; unique on user and day; FK indexed, explicit `onDelete`), a new service beside `claudeParser.ts`, `apps/api/src/routes/summary.ts`, shared types, tests. Savan copies the db app's env file into the worktree himself for the migration.
+  - accept:
+    - `GET /api/summary` (or a sibling read) returns the stored narrative for the requested day when one exists, scoped by `userId`.
+    - `POST /api/summary/narrative` for a day builds its prompt from the existing summary data only (counts, planned vs actual, task titles, outcomes, notes), makes one Claude call with the same model, client and error handling as the dump parser, stores the result and returns it. Pressing again replaces the stored text.
+    - Allowed only for today or a past day in the stored zone; a day with nothing on it is refused without a Claude call.
+    - Behind its own tight rate limiter, like the parse route. Task titles and notes are never logged; a Claude failure answers with the parser's existing error shape and stores nothing.
+    - The migration is additive and the build's `migrate deploy` applies it.
+
+- [ ] **M10-T3 — Day narrative on the Summary screen [dispatch: paste]**
+  - depends-on: M10-T2 (API), M10-T1 (both touch `Summary.tsx`)
+  - files: `apps/web/src/pages/Summary.tsx`, `apps/web/src/api/summary.ts`, tests
+  - accept:
+    - A day with something on it shows a "Write up my day" button; pressing it shows a busy state, then the narrative above the table. A stored narrative is shown on load with a "Rewrite" control instead.
+    - The button is absent for an empty day. A failure shows a retryable message and keeps any previous narrative; a rate-limit refusal says so plainly.
+    - Changing day while a write-up is in flight never shows that text under the wrong day.
+    - The narrative is plain text (no HTML rendering of model output), announced politely when it arrives, and focus is not moved.
 
 ---
 
