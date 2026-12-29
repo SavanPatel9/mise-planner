@@ -4,6 +4,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { getSettings } from "../api/settings";
 import { getDaySummary } from "../api/summary";
 import { ALERT_CLASSES, NOTICE_CLASSES } from "../components/messageClasses";
+import { markDayReviewed } from "../components/reviewNudgeStorage";
 import {
   formatDuration,
   outcomeLabel,
@@ -131,7 +132,8 @@ function barWidth(minutes: number, scale: number): string {
 /**
  * The day in review: the per-task table of planned against actual time, the
  * day's totals, and the way back through earlier days. Read-only — nothing on
- * this screen writes anything.
+ * this screen writes anything to the server; opening today is remembered in
+ * this browser, which is what quiets the shell's evening prompt.
  */
 export function Summary() {
   // The zone "today" is measured in: the user's stored one, which is the zone
@@ -276,6 +278,23 @@ export function Summary() {
       active = false;
     };
   }, [date]);
+
+  // The day this visit counts as reviewing, for the shell's evening prompt:
+  // today, once its read has landed, and only when "today" was measured in
+  // the stored zone — the prompt keys its own day by that zone, so a day
+  // guessed from the browser after a failed settings read is not the same
+  // claim. A past day on screen, a read still out and a failed one are all
+  // `null`.
+  const reviewedDay =
+    typeof zone === "string" && load.status === "ready" && load.date === today
+      ? today
+      : null;
+
+  useEffect(() => {
+    if (reviewedDay !== null) {
+      markDayReviewed(reviewedDay);
+    }
+  }, [reviewedDay]);
 
   const summary = load.status === "ready" ? load.summary : null;
   const scale = summary === null ? 1 : barScale(summary.tasks);

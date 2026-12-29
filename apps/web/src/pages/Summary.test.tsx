@@ -245,6 +245,8 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   vi.stubGlobal("fetch", fetchMock);
+  // The "reviewed" day the screen leaves for the shell's evening prompt.
+  window.localStorage.clear();
 });
 
 afterEach(() => {
@@ -1438,5 +1440,141 @@ describe("Summary's today", () => {
     expect(dayInput()).toHaveValue(TODAY);
     expect(dayInput()).toBeEnabled();
     expect(requestedDates()).toEqual([TODAY]);
+  });
+});
+
+describe("Summary marks the day reviewed", () => {
+  /** The key and value are pinned here on purpose: the shell reads them. */
+  const REVIEWED_KEY = "mise:review-nudge:reviewed-day";
+  const reviewedDay = () => window.localStorage.getItem(REVIEWED_KEY);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("writes today once today's read has landed, and not before", async () => {
+    const read = deferred();
+    route({ [READ]: () => read.promise });
+
+    render(<Summary />);
+    await dayReady();
+    await waitFor(() => {
+      expect(requestedDates()).toEqual([TODAY]);
+    });
+
+    // On screen but not yet read: opening a spinner is not reviewing a day.
+    expect(reviewedDay()).toBeNull();
+
+    await act(async () => {
+      read.resolve(jsonResponse(200, summary()));
+      await read.promise;
+    });
+    await waitForTable();
+
+    await waitFor(() => {
+      expect(reviewedDay()).toBe(TODAY);
+    });
+    // The day and nothing else, under the one key.
+    expect(window.localStorage).toHaveLength(1);
+  });
+
+  it("counts an empty today as reviewed too", async () => {
+    route({ [READ]: ok(emptyDay(TODAY)) });
+
+    render(<Summary />);
+
+    expect(await screen.findByText(NOTHING_HERE)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(reviewedDay()).toBe(TODAY);
+    });
+  });
+
+  it("writes nothing for a past day", async () => {
+    const todayRead = deferred();
+    route({
+      [READ]: byDate({
+        [TODAY]: () => todayRead.promise,
+        [YESTERDAY]: ok(summary({ date: YESTERDAY })),
+      }),
+    });
+
+    render(<Summary />);
+    await dayReady();
+    // Off today before its read answers, so yesterday is the only day this
+    // visit ever sees loaded.
+    fireEvent.click(previousDay());
+
+    await waitForTable();
+    expect(dayInput()).toHaveValue(YESTERDAY);
+    expect(
+      within(screen.getByRole("status")).getByText(loaded(YESTERDAY)),
+    ).toBeInTheDocument();
+    expect(reviewedDay()).toBeNull();
+
+    // Today's read landing behind a picker that has moved on is not a look
+    // at today either.
+    await act(async () => {
+      todayRead.resolve(jsonResponse(200, summary()));
+      await todayRead.promise;
+    });
+    expect(reviewedDay()).toBeNull();
+    expect(window.localStorage).toHaveLength(0);
+  });
+
+  it("writes nothing when today's read fails", async () => {
+    route({ [READ]: json(500, { error: "Internal Server Error" }) });
+
+    render(<Summary />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(LOAD_FAILED);
+    expect(reviewedDay()).toBeNull();
+  });
+
+  it("writes nothing when the stored zone could not be read", async () => {
+    route({ [SETTINGS]: offline, [READ]: ok(summary()) });
+
+    render(<Summary />);
+
+    // The screen falls back to the browser's day, which is not a day the
+    // shell's prompt — keyed by the stored zone — would recognise as its own.
+    expect(await waitForTable()).toBeInTheDocument();
+    expect(dayInput()).toHaveValue(TODAY);
+    expect(reviewedDay()).toBeNull();
+  });
+
+  it("writes the stored zone's today, not the browser's", async () => {
+    // UTC+14: a different calendar day from the browser's for most zones this
+    // can run in, and the day the shell's prompt will ask about either way.
+    const zone = "Pacific/Kiritimati";
+    const zoneToday = new Date(NOW.getTime() + 14 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    route({
+      [SETTINGS]: storedZone(zone),
+      [READ]: (url) =>
+        Promise.resolve(
+          jsonResponse(200, emptyDay(url.searchParams.get("date") ?? "")),
+        ),
+    });
+
+    render(<Summary />);
+    await dayReady();
+
+    expect(dayInput()).toHaveValue(zoneToday);
+    await waitFor(() => {
+      expect(reviewedDay()).toBe(zoneToday);
+    });
+  });
+
+  it("still draws the day when localStorage throws", async () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    });
+    route({ [READ]: ok(summary()) });
+
+    render(<Summary />);
+
+    expect(await waitForTable()).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 });

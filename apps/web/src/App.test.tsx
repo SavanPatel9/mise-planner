@@ -188,15 +188,19 @@ const signInLink = () =>
 const signOutButton = () => screen.getByRole("button", { name: /sign out/i });
 
 /**
- * The signed-in shell's own status region, which is the one outside `main`:
- * the screens inside it keep live regions of their own (the task list's is
- * always present), so a lookup by role alone finds more than one. Throws on
- * anything but exactly one, like `getByRole`.
+ * The signed-in shell's own status region, which is the unnamed one outside
+ * `main`: the screens inside it keep live regions of their own (the task
+ * list's is always present), and the evening review prompt's region sits
+ * beside this one under a name of its own, so a lookup by role alone finds
+ * more than one. Throws on anything but exactly one, like `getByRole`.
  */
 function shellStatus(): HTMLElement {
   const regions = screen
     .getAllByRole("status")
-    .filter((region) => region.closest("main") === null);
+    .filter(
+      (region) =>
+        region.closest("main") === null && !region.hasAttribute("aria-label"),
+    );
   const [only] = regions;
   if (only === undefined || regions.length !== 1) {
     throw new Error(
@@ -237,16 +241,30 @@ function expectStillSignedIn(): void {
   ).not.toBeInTheDocument();
 }
 
+/**
+ * Where the clock is pinned for every test unless it says otherwise: a
+ * morning in UTC, which is the zone `DEFAULT_ROUTES` stores. The shell's
+ * evening review prompt is due from 18:00 there, so without this the whole
+ * file would render a different shell depending on when it was run.
+ */
+const MORNING = new Date(Date.UTC(2026, 11, 10, 9, 0));
+
 beforeEach(() => {
+  // Only `Date` is faked, so the real timers `waitFor` polls on stay in place.
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(MORNING);
   vi.stubGlobal("fetch", fetchMock);
   window.history.replaceState(null, "", "/");
   // The shell remembers a picked view here for the day; jsdom keeps it across
   // tests in a file, so one test's navigation would decide the next's opening.
   window.sessionStorage.clear();
+  // Likewise the review prompt's "reviewed" and "dismissed" days.
+  window.localStorage.clear();
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   fetchMock.mockReset();
 });
 
@@ -1536,5 +1554,437 @@ describe("App opening view", () => {
     fireEvent.click(nav("Capture"));
 
     expect(await dumpBox()).toBeInTheDocument();
+  });
+});
+
+describe("App evening review prompt", () => {
+  const PROMPT = "Ready to review your day?";
+  const REVIEWED_KEY = "mise:review-nudge:reviewed-day";
+  const DISMISSED_KEY = "mise:review-nudge:dismissed-day";
+  /** The UTC day the clock is pinned to, which is the stored zone's day. */
+  const TODAY = "2026-12-10";
+
+  /** An instant on a December 2026 day, by the stored zone's (UTC) clock. */
+  const at = (hour: number, minute = 0, day = 10) =>
+    new Date(Date.UTC(2026, 11, day, hour, minute));
+
+  const main = () => screen.getByRole("main");
+  const nav = (name: string) => screen.getByRole("button", { name });
+  const reminder = () =>
+    screen.getByRole("status", { name: "Review reminder" });
+  const openSummary = () =>
+    screen.findByRole("button", { name: "Open Summary" });
+  const notNow = () => screen.getByRole("button", { name: "Not now" });
+  const queryOpenSummary = () =>
+    screen.queryByRole("button", { name: "Open Summary" });
+
+  /** Signs in and waits for the shell and its opening view, the task list. */
+  async function renderShell(): Promise<() => void> {
+    const { unmount } = render(<App />);
+    expect(
+      await screen.findByText("Chef · chef@example.com"),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: /to do/i }),
+    ).toBeInTheDocument();
+
+    return unmount;
+  }
+
+  /**
+   * Lets every request already answered reach the component: a prompt that is
+   * absent has nothing to wait for, so "still not there" is only worth
+   * asserting once the settings read behind it has had its turn.
+   */
+  async function settle(): Promise<void> {
+    for (let turn = 0; turn < 3; turn += 1) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+  }
+
+  /**
+   * Captures the prompt's once-a-minute re-read instead of waiting it out:
+   * every other interval (the Focus timer's included) runs for real, and the
+   * test fires this one when it means to.
+   */
+  function holdRecheck(): { fire: () => void; cleared: () => boolean } {
+    const realSetInterval = window.setInterval.bind(window);
+    const realClearInterval = window.clearInterval.bind(window);
+    const HELD = 987_654;
+    let recheck: (() => void) | null = null;
+    let cleared = false;
+
+    vi.spyOn(window, "setInterval").mockImplementation(((
+      handler: () => void,
+      ms?: number,
+    ) => {
+      if (ms === 60_000) {
+        recheck = handler;
+
+        return HELD;
+      }
+
+      return realSetInterval(handler, ms);
+    }) as typeof window.setInterval);
+    vi.spyOn(window, "clearInterval").mockImplementation(((id?: number) => {
+      if (id === HELD) {
+        cleared = true;
+
+        return;
+      }
+
+      realClearInterval(id);
+    }) as typeof window.clearInterval);
+
+    return {
+      fire: () => {
+        expect(recheck, "the prompt never started its re-read").not.toBeNull();
+        act(() => {
+          recheck?.();
+        });
+      },
+      cleared: () => cleared,
+    };
+  }
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("shows the prompt, with both controls, from 18:00 in the stored zone", async () => {
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    expect(await openSummary()).toBeInTheDocument();
+    expect(reminder()).toHaveTextContent(PROMPT);
+    expect(notNow()).toBeInTheDocument();
+    // Real buttons, so Enter and Space work without a handler of their own.
+    expect(queryOpenSummary()?.tagName).toBe("BUTTON");
+    expect(notNow().tagName).toBe("BUTTON");
+    // Its own region, above `main` and not inside it.
+    expect(main()).not.toContainElement(reminder());
+    expect(
+      reminder().compareDocumentPosition(main()) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).not.toBe(0);
+  });
+
+  it("measures 18:00 in the stored zone, not in UTC or the browser's", async () => {
+    // 05:00 UTC is 19:00 the same day at UTC+14, and morning nearly
+    // everywhere else.
+    vi.setSystemTime(at(5));
+    route({
+      [ME]: ok(USER),
+      [SETTINGS]: ok({
+        timezone: "Pacific/Kiritimati",
+        timezoneSource: "EXPLICIT",
+      }),
+    });
+    await renderShell();
+
+    expect(await openSummary()).toBeInTheDocument();
+  });
+
+  it("appears when 18:00 passes with the app open, without a remount or a focus move", async () => {
+    const recheck = holdRecheck();
+    vi.setSystemTime(at(17, 59));
+    route({ [ME]: ok(USER) });
+    const unmount = await renderShell();
+    await settle();
+
+    // The region is there, named and empty, before it has anything to say.
+    expect(reminder()).toBeEmptyDOMElement();
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+
+    // A re-read that finds it still 17:59 changes nothing.
+    recheck.fire();
+    expect(reminder()).toBeEmptyDOMElement();
+
+    const sameRegion = reminder();
+    nav("Today").focus();
+    vi.setSystemTime(at(18));
+    recheck.fire();
+
+    // The same node, now carrying its text: that is what gets announced.
+    expect(reminder()).toBe(sameRegion);
+    expect(reminder()).toHaveTextContent(PROMPT);
+    expect(queryOpenSummary()).toBeInTheDocument();
+    expect(nav("Today")).toHaveFocus();
+
+    // The re-read does not outlive the shell.
+    expect(recheck.cleared()).toBe(false);
+    unmount();
+    expect(recheck.cleared()).toBe(true);
+  });
+
+  it("reads the clock again when the tab becomes visible", async () => {
+    const visibility = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("hidden");
+    const removed = vi.spyOn(document, "removeEventListener");
+    vi.setSystemTime(at(17, 59));
+    route({ [ME]: ok(USER) });
+    const unmount = await renderShell();
+    await settle();
+
+    // Going hidden is not a reason to look.
+    vi.setSystemTime(at(18, 30));
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+
+    visibility.mockReturnValue("visible");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(queryOpenSummary()).toBeInTheDocument();
+
+    unmount();
+    expect(removed).toHaveBeenCalledWith(
+      "visibilitychange",
+      expect.any(Function),
+    );
+  });
+
+  it("stays away on Summary, and afterwards once today's Summary has loaded", async () => {
+    vi.setSystemTime(at(19));
+    route({ [ME]: ok(USER), [SUMMARY]: ok(DAY_SUMMARY) });
+    await renderShell();
+    expect(await openSummary()).toBeInTheDocument();
+    expect(window.localStorage.getItem(REVIEWED_KEY)).toBeNull();
+
+    fireEvent.click(nav("Summary"));
+
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(reminder()).toBeEmptyDOMElement();
+    expect(await screen.findByRole("table")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.localStorage.getItem(REVIEWED_KEY)).toBe(TODAY);
+    });
+
+    fireEvent.click(nav("Today"));
+
+    expect(main()).toHaveAccessibleName("Today");
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(reminder()).toBeEmptyDOMElement();
+  });
+
+  it("comes back after a Summary visit whose read never landed", async () => {
+    vi.setSystemTime(at(19));
+    route({ [ME]: ok(USER), [SUMMARY]: offline });
+    await renderShell();
+    expect(await openSummary()).toBeInTheDocument();
+
+    fireEvent.click(nav("Summary"));
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+
+    fireEvent.click(nav("Today"));
+
+    expect(queryOpenSummary()).toBeInTheDocument();
+    expect(window.localStorage.getItem(REVIEWED_KEY)).toBeNull();
+  });
+
+  it("goes on Not now, stays gone that day across a reload, and returns the next evening", async () => {
+    vi.setSystemTime(at(18, 5));
+    route({ [ME]: ok(USER) });
+    const unmountFirst = await renderShell();
+    expect(await openSummary()).toBeInTheDocument();
+
+    fireEvent.click(notNow());
+
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(reminder()).toBeEmptyDOMElement();
+    // Not dropped to `body`, and not left on a button that is gone.
+    expect(main()).toHaveFocus();
+    // The view did not move: dismissing is not navigating.
+    expect(main()).toHaveAccessibleName("Today");
+    // One fixed key holding the day and nothing else.
+    expect(window.localStorage).toHaveLength(1);
+    expect(window.localStorage.getItem(DISMISSED_KEY)).toBe(TODAY);
+    unmountFirst();
+
+    // A reload later the same evening.
+    vi.setSystemTime(at(22));
+    const unmountSecond = await renderShell();
+    await settle();
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    unmountSecond();
+
+    // The next morning: not yet. The next evening: asked again.
+    vi.setSystemTime(at(9, 0, 11));
+    const unmountThird = await renderShell();
+    await settle();
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    unmountThird();
+
+    vi.setSystemTime(at(18, 0, 11));
+    await renderShell();
+    expect(await openSummary()).toBeInTheDocument();
+    // Still one key: the new day is not a new entry.
+    expect(window.localStorage.getItem(DISMISSED_KEY)).toBe(TODAY);
+    expect(window.localStorage).toHaveLength(1);
+  });
+
+  it("opens Summary through the shell's own navigation", async () => {
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER), [SUMMARY]: ok(DAY_SUMMARY) });
+    await renderShell();
+
+    fireEvent.click(await openSummary());
+
+    expect(main()).toHaveAccessibleName("Summary");
+    expect(
+      await screen.findByRole("heading", { name: "Summary", level: 2 }),
+    ).toBeInTheDocument();
+    expect(nav("Summary")).toHaveAttribute("aria-current", "page");
+    // Focus follows the view, as it does for a nav click.
+    expect(main()).toHaveFocus();
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    // And it counts as the day's pick, like any other.
+    expect(window.sessionStorage).toHaveLength(1);
+  });
+
+  it("shows nothing and says nothing when the settings read fails", async () => {
+    const recheck = holdRecheck();
+    vi.setSystemTime(at(20));
+    route({ [ME]: ok(USER), [SETTINGS]: offline });
+    await renderShell();
+    await settle();
+    recheck.fire();
+
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(reminder()).toBeEmptyDOMElement();
+    expect(shellStatus()).toBeEmptyDOMElement();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows nothing for a stored zone this browser cannot resolve", async () => {
+    vi.setSystemTime(at(20));
+    route({
+      [ME]: ok(USER),
+      [SETTINGS]: ok({
+        timezone: "Mars/Olympus_Mons",
+        timezoneSource: "EXPLICIT",
+      }),
+    });
+    await renderShell();
+    await settle();
+
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(reminder()).toBeEmptyDOMElement();
+  });
+
+  it("still shows, and still dismisses for the mount, when localStorage throws", async () => {
+    const blocked = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(blocked);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(blocked);
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    expect(await openSummary()).toBeInTheDocument();
+
+    fireEvent.click(notNow());
+
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+    expect(main()).toHaveFocus();
+    // And it stays hidden through a view change on the same mount.
+    fireEvent.click(nav("Plan"));
+    expect(main()).toHaveAccessibleName("Plan");
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+  });
+
+  it("works when the localStorage getter itself throws", async () => {
+    vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    });
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER) });
+    await renderShell();
+
+    expect(await openSummary()).toBeInTheDocument();
+    fireEvent.click(notNow());
+    expect(queryOpenSummary()).not.toBeInTheDocument();
+  });
+
+  it("leaves the shell's own status region the one the sign-out failure uses", async () => {
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER), [LOGOUT]: json(500, { error: "boom" }) });
+    await renderShell();
+    expect(await openSummary()).toBeInTheDocument();
+
+    // Two regions outside `main` now; the lookup still finds the unnamed one.
+    expect(shellStatus()).toBeEmptyDOMElement();
+    expect(shellStatus()).not.toBe(reminder());
+
+    fireEvent.click(signOutButton());
+
+    await waitFor(() => {
+      expect(shellStatus()).toHaveTextContent(SIGN_OUT_FAILED);
+    });
+    expect(reminder()).toHaveTextContent(PROMPT);
+    expect(reminder()).not.toHaveTextContent(SIGN_OUT_FAILED);
+  });
+
+  it("sits above a running session without taking its controls", async () => {
+    vi.setSystemTime(at(18));
+    route({ [ME]: ok(USER), [ACTIVE_SESSION]: ok(startedSession()) });
+    await renderShell();
+    fireEvent.click(screen.getByRole("button", { name: /^focus/i }));
+
+    const running = await screen.findByRole("region", {
+      name: "Running session",
+    });
+    expect(await openSummary()).toBeInTheDocument();
+
+    // Outside the timer card, and before `main` in the document.
+    expect(running).not.toContainElement(reminder());
+    expect(main()).not.toContainElement(reminder());
+    // The session's own controls are all still there to press.
+    expect(
+      within(running).getByRole("button", { name: "End session" }),
+    ).toBeEnabled();
+    // Arriving on Focus put focus on `main`; the prompt did not take it.
+    expect(main()).toHaveFocus();
+
+    fireEvent.click(notNow());
+
+    expect(
+      within(running).getByRole("button", { name: "End session" }),
+    ).toBeEnabled();
+    expect(main()).toHaveAccessibleName("Focus");
+  });
+
+  it("may show while the opening view is undecided, and does not decide it", async () => {
+    vi.setSystemTime(at(18));
+    const dumped = deferred();
+    route({ [ME]: ok(USER), [DUMP_TODAY]: () => dumped.promise });
+    render(<App />);
+    expect(
+      await screen.findByText("Chef · chef@example.com"),
+    ).toBeInTheDocument();
+
+    expect(await openSummary()).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Loading");
+
+    await act(async () => {
+      dumped.resolve(jsonResponse(200, { dumpedToday: false }));
+      await dumped.promise;
+    });
+
+    // No dump saved today, so Capture — exactly as without the prompt.
+    expect(
+      await screen.findByRole("textbox", { name: "Brain dump" }),
+    ).toBeInTheDocument();
+    expect(main()).toHaveAccessibleName("Capture");
+    expect(queryOpenSummary()).toBeInTheDocument();
+    expect(window.sessionStorage).toHaveLength(0);
   });
 });

@@ -6,6 +6,7 @@ import { getActiveSession } from "./api/sessions";
 import { AuthProvider } from "./auth/AuthProvider";
 import { useAuth } from "./auth/authContext";
 import { stripAuthErrorParam } from "./auth/authError";
+import { ReviewNudge } from "./components/ReviewNudge";
 import { Dump, type DumpState } from "./pages/Dump";
 import { Focus } from "./pages/Focus";
 import { Plan } from "./pages/Plan";
@@ -367,6 +368,17 @@ function AppShell({
           </p>
         ) : null}
       </div>
+
+      {/* The evening prompt, in a region of its own between the header and
+          `main`: on every screen, and never inside one — so it sits outside
+          the Focus timer card and takes nothing from a running session. */}
+      <ReviewNudge
+        onSummary={view === "summary"}
+        onOpenSummary={() => {
+          handleNavigate("summary");
+        }}
+        focusFallback={mainRef}
+      />
 
       {/* Named after the current view and focusable so switching screens can
           move focus here; the outline is left to the browser rather than

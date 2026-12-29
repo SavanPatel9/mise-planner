@@ -1489,8 +1489,12 @@ describe("Plan start session", () => {
       screen.queryByRole("button", { name: startSessionLabel("Write spec") }),
     ).not.toBeInTheDocument();
     // The button the user pressed is gone; focus is on what replaced it, not
-    // dropped to the page.
-    expect(card("Write spec").getByText("Done")).toHaveFocus();
+    // dropped to the page. Waited for, not read at once: the card moves focus
+    // in a passive effect after the render that closes it, and the alert
+    // awaited above can be found between that render and the effect.
+    await waitFor(() => {
+      expect(card("Write spec").getByText("Done")).toHaveFocus();
+    });
     expect(timeInput(startLabel("Write spec"))).toBeEnabled();
 
     // Only the refused block was taken from the re-read: the other card keeps
