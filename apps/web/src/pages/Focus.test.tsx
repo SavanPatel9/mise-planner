@@ -1,5 +1,6 @@
 import type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndedSessionDto,
   SessionTaskDto,
   Task,
@@ -23,6 +24,8 @@ const START = `POST ${SESSIONS}`;
 const switchKey = (id: string) => `POST ${SESSIONS}/${id}/switch`;
 const extendKey = (id: string) => `PATCH ${SESSIONS}/${id}`;
 const endKey = (id: string) => `POST ${SESSIONS}/${id}/end`;
+const LAST_AUTO_CLOSED_PATH = `${SESSIONS}/last-auto-closed`;
+const LAST_AUTO_CLOSED = `GET ${LAST_AUTO_CLOSED_PATH}`;
 
 /** Fixed "now"; every `startedAt` fixture is an offset from it. */
 const NOW = Date.parse("2026-11-22T09:30:00.000Z");
@@ -36,7 +39,13 @@ const fetchMock = vi.fn<typeof fetch>();
 /** A handler per `METHOD /api/...`; anything unrouted is a test bug, not a 404. */
 type Routes = Record<string, () => Promise<Response>>;
 
-function route(routes: Routes): void {
+function route(given: Routes): void {
+  // Every landing on the picker reads whether the last session was closed
+  // automatically. "Nothing to report" is the answer in every test that is
+  // not about that notice, so it is routed here once; a test that is about
+  // it names the route itself.
+  const routes: Routes = { [LAST_AUTO_CLOSED]: noContent, ...given };
+
   fetchMock.mockImplementation((input, init) => {
     const path = new URL(String(input), window.location.origin).pathname;
     const key = `${init?.method ?? "GET"} ${path}`;
@@ -197,6 +206,16 @@ const startButton = () =>
   screen.getByRole("button", { name: /start session/i });
 const minutesField = () => screen.getByRole("spinbutton", { name: "Minutes" });
 
+/** The picker's own section — also where focus lands when a control above it goes. */
+const pickerSection = () =>
+  screen.getByRole("region", { name: /tasks for this session/i });
+
+/**
+ * The picker's count line. Scoped to its section: the setup screen has a
+ * second status region, for the auto-closed notice.
+ */
+const pickCount = () => within(pickerSection()).getByRole("status");
+
 /** The row the clock is on, by `aria-current` — the highlight's own signal. */
 const currentRowName = () => {
   const current = screen
@@ -241,6 +260,9 @@ afterEach(() => {
   vi.unstubAllGlobals();
   fetchMock.mockReset();
   vi.useRealTimers();
+  // The auto-closed notice remembers what it has been dismissed for.
+  vi.restoreAllMocks();
+  window.localStorage.clear();
 });
 
 describe("Focus load", () => {
@@ -603,7 +625,7 @@ describe("Focus start", () => {
     expect(
       screen.getByRole("button", { name: "Write spec, picked 2 of 2" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(pickCount()).toHaveTextContent(
       /2 picked — starting with “Sharpen knives”/,
     );
   });
@@ -629,7 +651,7 @@ describe("Focus start", () => {
     expect(
       screen.queryByRole("button", { name: /^Task 21,/ }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(
+    expect(pickCount()).toHaveTextContent(
       "That's all 20 tasks one session can hold.",
     );
 
@@ -2048,9 +2070,7 @@ describe("Focus end", () => {
     await settle();
 
     // Back on the picker with nothing held over from the session that ended.
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "No tasks picked yet.",
-    );
+    expect(pickCount()).toHaveTextContent("No tasks picked yet.");
 
     fireEvent.click(screen.getByRole("button", { name: "Sharpen knives" }));
     fireEvent.click(startButton());
@@ -2944,5 +2964,440 @@ describe("Focus number keys", () => {
     expect(
       screen.getByRole("button", { name: /^Write spec/ }),
     ).toHaveAccessibleName("Write spec, Working on this now");
+  });
+});
+
+describe("Focus auto-closed notice", () => {
+  const COPY =
+    "Your last session was closed automatically because it was left running.";
+  const ENDED_ELSEWHERE = "That session was already wrapped up somewhere else.";
+  const ACK_KEY = "mise.focus.autoClosedAck";
+  const ENDED_AT = "2026-11-21T17:25:00.000Z";
+  /**
+   * Built the way the screen builds it rather than spelled out, so the
+   * assertion holds in whatever locale and zone the suite runs in.
+   */
+  const ENDED_AT_LABEL = new Intl.DateTimeFormat(undefined, {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(new Date(ENDED_AT));
+
+  const OPEN_TASKS = [
+    task({ id: "t1", title: "Write spec" }),
+    task({ id: "t2", title: "Sharpen knives" }),
+  ];
+
+  /** Yesterday's session, as the endpoint reports one the rollover closed. */
+  const autoClosed = (
+    overrides: Partial<AutoClosedSessionDto> = {},
+  ): AutoClosedSessionDto => ({
+    id: "s0",
+    plannedMin: 25,
+    startedAt: "2026-11-21T17:00:00.000Z",
+    endedAt: ENDED_AT,
+    tasks: [
+      { taskId: "t8", title: "Order shallots" },
+      { taskId: "t9", title: "Label the walk-in" },
+    ],
+    ...overrides,
+  });
+
+  /** By name: the picker's count line is a status region too. */
+  const noticeRegion = () =>
+    screen.getByRole("status", { name: "Last session" });
+  const dismissButton = () => screen.queryByRole("button", { name: "Dismiss" });
+
+  const TWO_TASK_SESSION = session({
+    tasks: [
+      sessionTask({ taskId: "t1", title: "Write spec" }),
+      sessionTask({ taskId: "t2", title: "Sharpen knives" }),
+    ],
+  });
+
+  it("tells the user, with the tasks and the recorded end, and nothing to edit", async () => {
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: ok(autoClosed()),
+    });
+
+    await renderFocus();
+
+    const region = noticeRegion();
+    expect(region).toHaveTextContent(COPY);
+    expect(
+      within(region)
+        .getAllByRole("listitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Order shallots", "Label the walk-in"]);
+    expect(region).toHaveTextContent(`Recorded as ending ${ENDED_AT_LABEL}.`);
+    // Polite: a status region, not an alert.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // A notice only. Nothing inside it can be operated, and the one control
+    // beside it is Dismiss.
+    expect(within(region).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(region).queryByRole("textbox")).not.toBeInTheDocument();
+    expect(within(region).queryByRole("radio")).not.toBeInTheDocument();
+    expect(within(region).queryByRole("link")).not.toBeInTheDocument();
+    expect(dismissButton()).toBeInTheDocument();
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(1);
+  });
+
+  it("goes for good on Dismiss, leaving focus on the picker", async () => {
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: ok(autoClosed()),
+    });
+
+    const first = render(<Focus session={null} onSessionChange={vi.fn()} />);
+    await settle();
+    const dismiss = dismissButton();
+    expect(dismiss).not.toBeNull();
+    dismiss?.focus();
+    fireEvent.click(dismiss as HTMLElement);
+
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(screen.queryByText(COPY)).not.toBeInTheDocument();
+    expect(dismissButton()).not.toBeInTheDocument();
+    // Not `body`: the button took its own focus with it.
+    expect(pickerSection()).toHaveFocus();
+    // Only the id is kept, under the one key.
+    expect(window.localStorage.getItem(ACK_KEY)).toBe("s0");
+    expect(window.localStorage).toHaveLength(1);
+
+    // Another visit on this device: the endpoint still reports the session,
+    // and the screen still says nothing about it.
+    first.unmount();
+    await renderFocus();
+
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(2);
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(screen.queryByText(COPY)).not.toBeInTheDocument();
+  });
+
+  it("shows a later auto-closed session even after an earlier one was dismissed", async () => {
+    window.localStorage.setItem(ACK_KEY, "s0");
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: ok(autoClosed({ id: "s5" })),
+    });
+
+    await renderFocus();
+
+    expect(noticeRegion()).toHaveTextContent(COPY);
+  });
+
+  it("is acknowledged by starting a new session, so that session's end brings no notice back", async () => {
+    const started = session({
+      tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(started)),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      // The endpoint goes on reporting the old session: only this device's
+      // memory of it stands between the user and a second telling.
+      [LAST_AUTO_CLOSED]: ok(autoClosed()),
+      [START]: json(201, started),
+      [endKey("s1")]: ok({}),
+    });
+
+    await renderFocus();
+    expect(noticeRegion()).toHaveTextContent(COPY);
+
+    fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+    fireEvent.click(startButton());
+    await settle();
+
+    expect(screen.getByText("Time remaining")).toBeInTheDocument();
+    expect(window.localStorage.getItem(ACK_KEY)).toBe("s0");
+
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Write spec" })).getByRole(
+        "radio",
+        { name: "Done" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /save and end session/i }),
+    );
+    await settle();
+    await settle();
+
+    // Back on the picker, which asked again and was told the same thing.
+    expect(
+      screen.getByRole("heading", { name: /tasks for this session/i }),
+    ).toBeInTheDocument();
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(2);
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(screen.queryByText(COPY)).not.toBeInTheDocument();
+  });
+
+  it("says nothing when there is nothing to report", async () => {
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: noContent,
+    });
+
+    await renderFocus();
+
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(1);
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(dismissButton()).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["the request never lands", offline],
+    ["the server errors", json(500, { error: "Internal error" })],
+  ])(
+    "says nothing, and leaves the picker usable, when %s",
+    async (_name, failure) => {
+      const started = session({
+        tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+      });
+      route({
+        [GET_ACTIVE]: sequence(noContent, ok(started)),
+        [LIST_TASKS]: ok(OPEN_TASKS),
+        [LAST_AUTO_CLOSED]: failure,
+        [START]: json(201, started),
+      });
+
+      await renderFocus();
+
+      expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(1);
+      expect(noticeRegion()).toBeEmptyDOMElement();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+      fireEvent.click(startButton());
+      await settle();
+
+      expect(screen.getByText("Time remaining")).toBeInTheDocument();
+    },
+  );
+
+  it("has its named region, and the picker, on screen before the read answers", async () => {
+    const read = deferred();
+    route({
+      [GET_ACTIVE]: noContent,
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: () => read.promise,
+    });
+
+    await renderFocus();
+
+    // The picker did not wait: it is whole and usable with the read still out.
+    expect(
+      screen.getByRole("button", { name: "Write spec" }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+    expect(pickCount()).toHaveTextContent("1 picked");
+    // And the region the notice will be announced through is already there,
+    // empty, and told apart from the picker's count line by its name.
+    const region = noticeRegion();
+    expect(region).toBeEmptyDOMElement();
+    expect(region).not.toBe(pickCount());
+
+    await act(async () => {
+      read.resolve(jsonResponse(200, autoClosed()));
+      await read.promise;
+    });
+    await settle();
+
+    // The same element, now with its text: an insertion into a live region.
+    expect(noticeRegion()).toBe(region);
+    expect(region).toHaveTextContent(COPY);
+    // The pick made meanwhile is untouched.
+    expect(pickCount()).toHaveTextContent("1 picked");
+  });
+
+  it("does not ask while a session is running", async () => {
+    route({ [GET_ACTIVE]: ok(TWO_TASK_SESSION) });
+
+    await renderFocus();
+
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(0);
+    expect(
+      screen.queryByRole("status", { name: "Last session" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("replaces the ended-elsewhere line when the dead session is the one closed automatically", async () => {
+    const read = deferred();
+    route({
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), noContent),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+      [LAST_AUTO_CLOSED]: () => read.promise,
+    });
+
+    await renderFocus();
+    const tapped = screen.getByRole("button", { name: /^Sharpen knives/ });
+    tapped.focus();
+    fireEvent.click(tapped);
+    await settle();
+    await settle();
+
+    // On the picker, focus kept, and no explanation ventured until the read
+    // says which one is true.
+    expect(pickerSection()).toHaveFocus();
+    expect(screen.queryByText(ENDED_ELSEWHERE)).not.toBeInTheDocument();
+    expect(noticeRegion()).toBeEmptyDOMElement();
+
+    await act(async () => {
+      read.resolve(
+        jsonResponse(
+          200,
+          autoClosed({
+            id: "s1",
+            tasks: [
+              { taskId: "t1", title: "Write spec" },
+              { taskId: "t2", title: "Sharpen knives" },
+            ],
+          }),
+        ),
+      );
+      await read.promise;
+    });
+    await settle();
+
+    expect(noticeRegion()).toHaveTextContent(COPY);
+    expect(screen.queryByText(ENDED_ELSEWHERE)).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(pickerSection()).toHaveFocus();
+
+    // Dismissing the notice does not hand the screen back to the line it
+    // replaced: that session has been explained.
+    fireEvent.click(dismissButton() as HTMLElement);
+
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(screen.queryByText(ENDED_ELSEWHERE)).not.toBeInTheDocument();
+    expect(pickerSection()).toHaveFocus();
+  });
+
+  it("replaces the ended-elsewhere line the same way when it is the end that 409s", async () => {
+    route({
+      [GET_ACTIVE]: ok(
+        session({
+          tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+        }),
+      ),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [endKey("s1")]: json(409, { error: "Conflict" }),
+      [LAST_AUTO_CLOSED]: ok(
+        autoClosed({
+          id: "s1",
+          tasks: [{ taskId: "t1", title: "Write spec" }],
+        }),
+      ),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Write spec" })).getByRole(
+        "radio",
+        { name: "Done" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /save and end session/i }),
+    );
+    await settle();
+    await settle();
+
+    expect(noticeRegion()).toHaveTextContent(COPY);
+    expect(screen.queryByText(ENDED_ELSEWHERE)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["reports nothing", noContent],
+    ["fails", offline],
+  ])(
+    "keeps the ended-elsewhere line when the read %s",
+    async (_name, answer) => {
+      route({
+        [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), noContent),
+        [LIST_TASKS]: ok(OPEN_TASKS),
+        [switchKey("s1")]: json(409, { error: "Conflict" }),
+        [LAST_AUTO_CLOSED]: answer,
+      });
+
+      await renderFocus();
+      fireEvent.click(screen.getByRole("button", { name: /^Sharpen knives/ }));
+      await settle();
+      await settle();
+
+      expect(screen.getByRole("alert")).toHaveTextContent(ENDED_ELSEWHERE);
+      expect(noticeRegion()).toBeEmptyDOMElement();
+    },
+  );
+
+  it("keeps the ended-elsewhere line beside a notice about a different session", async () => {
+    route({
+      [GET_ACTIVE]: sequence(ok(TWO_TASK_SESSION), noContent),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [switchKey("s1")]: json(409, { error: "Conflict" }),
+      // Not the session this screen was running: that one ended some other
+      // way, and the line about it is still the truth.
+      [LAST_AUTO_CLOSED]: ok(autoClosed({ id: "s0" })),
+    });
+
+    await renderFocus();
+    fireEvent.click(screen.getByRole("button", { name: /^Sharpen knives/ }));
+    await settle();
+    await settle();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(ENDED_ELSEWHERE);
+    expect(noticeRegion()).toHaveTextContent(COPY);
+  });
+
+  it("still shows, and still dismisses for this visit, when storage is unavailable", async () => {
+    const refuse = () => {
+      throw new DOMException("The operation is insecure.", "SecurityError");
+    };
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(refuse);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(refuse);
+    const started = session({
+      tasks: [sessionTask({ taskId: "t1", title: "Write spec" })],
+    });
+    route({
+      [GET_ACTIVE]: sequence(noContent, ok(started)),
+      [LIST_TASKS]: ok(OPEN_TASKS),
+      [LAST_AUTO_CLOSED]: ok(autoClosed()),
+      [START]: json(201, started),
+      [endKey("s1")]: ok({}),
+    });
+
+    await renderFocus();
+    expect(noticeRegion()).toHaveTextContent(COPY);
+
+    fireEvent.click(dismissButton() as HTMLElement);
+
+    expect(noticeRegion()).toBeEmptyDOMElement();
+    expect(pickerSection()).toHaveFocus();
+
+    // Hidden for the rest of this visit, a return to the picker included.
+    fireEvent.click(screen.getByRole("button", { name: "Write spec" }));
+    fireEvent.click(startButton());
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: "End session" }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Write spec" })).getByRole(
+        "radio",
+        { name: "Done" },
+      ),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /save and end session/i }),
+    );
+    await settle();
+    await settle();
+
+    expect(callsTo("GET", LAST_AUTO_CLOSED_PATH)).toHaveLength(2);
+    expect(noticeRegion()).toBeEmptyDOMElement();
   });
 });

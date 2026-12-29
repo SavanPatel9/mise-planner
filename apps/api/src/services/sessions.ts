@@ -12,6 +12,7 @@
 import { prisma } from "@mise/db";
 import type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndedSessionDto,
   EndSessionInput,
   ExtendSessionInput,
@@ -190,6 +191,16 @@ const PRIOR_NOTE_ORDER_BY: {
   { sessionId: "desc" },
 ];
 
+/**
+ * The order the last-ended read takes its one row in: the session stamped
+ * ended most recently. `id` is the tiebreak that makes a re-read of two
+ * sessions stamped in the same millisecond return the same one twice.
+ */
+const LAST_ENDED_ORDER_BY: { endedAt?: "desc"; id?: "desc" }[] = [
+  { endedAt: "desc" },
+  { id: "desc" },
+];
+
 /** `userId` spelled as required, so no `where` in this module can omit it. */
 interface UserScope {
   userId: string;
@@ -225,8 +236,9 @@ interface SessionChildScope {
  */
 
 /**
- * A session read: either one session by the `[id, userId]` pair, or this user's
- * open session. The union is what keeps a bare `{ userId }` read out — every
+ * A session read: one session by the `[id, userId]` pair, this user's open
+ * session, or this user's ended ones (of which `getLastAutoClosedSession` takes
+ * the latest). The union is what keeps a bare `{ userId }` read out — every
  * read names which session it means — while leaving `findFirst` a single
  * signature, which it has to be: a generic method is not assignable to an
  * overloaded (or union-argument) one, so a second signature for the
@@ -235,9 +247,10 @@ interface SessionChildScope {
  * would cost that second signature.
  */
 type FindSessionArgs = {
-  where: UserScope & ({ id: string } | { endedAt: null });
+  where: UserScope &
+    ({ id: string } | { endedAt: null } | { endedAt: { not: null } });
   select: SessionSelect;
-  orderBy?: { startedAt: "desc" };
+  orderBy?: { startedAt: "desc" } | typeof LAST_ENDED_ORDER_BY;
 };
 
 type CreateSessionArgs = {
@@ -792,6 +805,64 @@ export async function getActiveSession(
       ),
       openSegment,
     );
+  });
+}
+
+/**
+ * This user's most recent ended session, when the stale-session close below is
+ * what ended it — or null when there is nothing of the kind to report.
+ *
+ * "Closed automatically" is read off the rows rather than stored: `endSession`
+ * writes an outcome on every task of the session it ends (the request is
+ * refused unless it names each one), and `closeStaleSessions` writes none. So
+ * an ended session whose tasks are all without an outcome is one no End
+ * request finished.
+ *
+ * Only the latest ended session is looked at. If the user ended that one
+ * themselves, an older automatic close behind it is old news and stays
+ * unreported; a session still open is not ended and is not this read's
+ * concern. A session with no task rows at all — a state this module never
+ * writes — reports nothing, since there would be nothing to name.
+ *
+ * Two statements in one transaction, both read-only. The titles ride the join
+ * `SESSION_TASK_SELECT` already makes, so a task dropped since is still named.
+ */
+export async function getLastAutoClosedSession(
+  userId: string,
+  client: SessionClient = prisma,
+): Promise<AutoClosedSessionDto | null> {
+  return client.$transaction(async (tx) => {
+    const session = await tx.session.findFirst({
+      where: { userId, endedAt: { not: null } },
+      select: SESSION_SELECT,
+      orderBy: LAST_ENDED_ORDER_BY,
+    });
+    // `endedAt` is non-null by the `where`; the guard is the type's.
+    if (session === null || session.endedAt === null) {
+      return null;
+    }
+
+    const taskRows = await tx.sessionTask.findMany({
+      where: { sessionId: session.id, session: { userId } },
+      orderBy: SESSION_TASK_ORDER_BY,
+      select: SESSION_TASK_SELECT,
+    });
+    if (taskRows.length === 0 || taskRows.some((row) => row.outcome !== null)) {
+      return null;
+    }
+
+    // Field by field, as every mapper here: notes, projects and estimates are
+    // not part of a notice.
+    return {
+      id: session.id,
+      plannedMin: session.plannedMin,
+      startedAt: session.startedAt.toISOString(),
+      endedAt: session.endedAt.toISOString(),
+      tasks: taskRows.map((row) => ({
+        taskId: row.task.id,
+        title: row.task.title,
+      })),
+    };
   });
 }
 

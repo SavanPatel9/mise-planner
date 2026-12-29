@@ -86,6 +86,7 @@ vi.mock("@mise/db", () => ({
 
 import type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndedSessionDto,
   EndSessionInput,
   SessionSegmentDto,
@@ -3917,6 +3918,347 @@ describe("the sessions router", () => {
     });
   });
 
+  describe("reading the last auto-closed session", () => {
+    const LAST_AUTO_CLOSED_PATH = "/api/sessions/last-auto-closed";
+
+    /** The session the rollover closed: every task of it without an outcome. */
+    const AUTO_CLOSED_ID = "session-cuid-m9t4-auto";
+    /** One the user ended, so each of its tasks carries an outcome. */
+    const USER_ENDED_ID = "session-cuid-m9t4-ended";
+    const OPEN_ID = "session-cuid-m9t4-open";
+
+    const AUTO_STARTED_ISO = "2026-11-14T22:00:00.000Z";
+    const AUTO_ENDED_ISO = "2026-11-14T22:50:00.000Z";
+    const USER_ENDED_ISO = "2026-11-15T10:00:00.000Z";
+
+    /** A stored session with what the rows the service selects do not carry. */
+    interface StoredSession {
+      row: SessionRow;
+      userId: string;
+      tasks: SessionTaskRow[];
+    }
+
+    function stored(
+      id: string,
+      endedAt: string | null,
+      tasks: SessionTaskRow[],
+      overrides: Partial<SessionRow> & { userId?: string } = {},
+    ): StoredSession {
+      const { userId = USER_ID, ...row } = overrides;
+
+      return {
+        row: sessionRow({
+          id,
+          startedAt: new Date(AUTO_STARTED_ISO),
+          endedAt: endedAt === null ? null : new Date(endedAt),
+          ...row,
+        }),
+        userId,
+        tasks,
+      };
+    }
+
+    const unrecorded = (id: string): SessionTaskRow => sessionTaskRow(id);
+    const recorded = (id: string, outcome: TaskOutcome): SessionTaskRow => ({
+      ...sessionTaskRow(id),
+      outcome,
+    });
+
+    /**
+     * Arms the two statements the read issues against a set of stored
+     * sessions. Both doubles answer the `where` they are handed the way
+     * Postgres would — the user, the `endedAt` filter, the order — so a read
+     * that dropped its scope, forgot the "ended" filter or sorted on the wrong
+     * column answers with a different session rather than only failing an
+     * argument assertion.
+     */
+    function armSessions(sessions: StoredSession[]): void {
+      db.txSessionFindFirst.mockImplementation(
+        ({
+          where,
+          orderBy,
+        }: {
+          where: { userId?: string; id?: string; endedAt?: unknown };
+          orderBy?: unknown;
+        }) => {
+          const wantsEnded =
+            typeof where.endedAt === "object" && where.endedAt !== null;
+          const matched = sessions.filter(
+            (entry) =>
+              entry.userId === where.userId &&
+              (where.id === undefined || entry.row.id === where.id) &&
+              (where.endedAt === undefined ||
+                (wantsEnded
+                  ? entry.row.endedAt !== null
+                  : entry.row.endedAt === null)),
+          );
+          const byEndedAt = (JSON.stringify(orderBy) ?? "").includes(
+            '"endedAt":"desc"',
+          );
+          const ordered = byEndedAt
+            ? [...matched].sort(
+                (left, right) =>
+                  (right.row.endedAt?.getTime() ?? 0) -
+                    (left.row.endedAt?.getTime() ?? 0) ||
+                  right.row.id.localeCompare(left.row.id),
+              )
+            : matched;
+
+          return Promise.resolve(ordered[0]?.row ?? null);
+        },
+      );
+      db.txSessionTaskFindMany.mockImplementation(
+        ({
+          where,
+        }: {
+          where: { sessionId: string; session: { userId: string } };
+        }) => {
+          const match = sessions.find(
+            (entry) =>
+              entry.row.id === where.sessionId &&
+              entry.userId === where.session.userId,
+          );
+
+          return Promise.resolve(match?.tasks ?? []);
+        },
+      );
+    }
+
+    it("answers the latest ended session when none of its tasks has an outcome", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [
+          unrecorded(TASK_B),
+          unrecorded(TASK_A),
+        ]),
+      ]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(200);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      // Spelled out: the whole of the wire shape, and nothing an edit would
+      // need — no outcome, note, project, estimate or segment. The tasks come
+      // in the order the store returned them, which is the session's own.
+      expect(response.body).toEqual({
+        id: AUTO_CLOSED_ID,
+        plannedMin: PLANNED_MIN,
+        startedAt: AUTO_STARTED_ISO,
+        endedAt: AUTO_ENDED_ISO,
+        tasks: [
+          { taskId: TASK_B, title: "Dice the shallots" },
+          { taskId: TASK_A, title: "Sharpen the knives" },
+        ],
+      } satisfies AutoClosedSessionDto);
+
+      // Two statements on one transaction client, and nothing written.
+      expect(txCalls.map((call) => call.method)).toEqual([
+        "session.findFirst",
+        "sessionTask.findMany",
+      ]);
+      expect(new Set(txCalls.map((call) => call.tx)).size).toBe(1);
+      expectNothingOutsideTransaction();
+      expectNoWrite();
+
+      // "The most recent ended session of this user's", in full.
+      const probe = nthArg<{ where: unknown; orderBy: unknown }>(
+        db.txSessionFindFirst,
+        0,
+      );
+      expect(probe.where).toEqual({
+        userId: USER_ID,
+        endedAt: { not: null },
+      });
+      expect(probe.orderBy).toEqual([{ endedAt: "desc" }, { id: "desc" }]);
+
+      const tasks = nthArg<{ where: unknown; orderBy: unknown }>(
+        db.txSessionTaskFindMany,
+        0,
+      );
+      expect(tasks.where).toEqual({
+        sessionId: AUTO_CLOSED_ID,
+        session: { userId: USER_ID },
+      });
+      expect(tasks.orderBy).toEqual([{ createdAt: "asc" }, { taskId: "asc" }]);
+    });
+
+    it("still names a task that has been dropped since", async () => {
+      const { app, cookie } = await signedInApp();
+      const dropped: SessionTaskRow = {
+        ...unrecorded(TASK_A),
+        task: { ...taskRowOf(TASK_A), status: "DROPPED" },
+      };
+      armSessions([stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [dropped])]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(200);
+
+      expect((response.body as AutoClosedSessionDto).tasks).toEqual([
+        { taskId: TASK_A, title: "Sharpen the knives" },
+      ]);
+    });
+
+    it("answers 204 when the latest ended session was ended by the user, even behind an older auto-closed one", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [unrecorded(TASK_A)]),
+        stored(USER_ENDED_ID, USER_ENDED_ISO, [
+          recorded(TASK_A, "DONE"),
+          recorded(TASK_B, "NOT_STARTED"),
+        ]),
+      ]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(204);
+      expect(response.text).toBe("");
+      // The older session was never read: only the latest one's tasks were.
+      expect(
+        nthArg<{ where: { sessionId: string } }>(db.txSessionTaskFindMany, 0)
+          .where.sessionId,
+      ).toBe(USER_ENDED_ID);
+      expect(db.txSessionTaskFindMany).toHaveBeenCalledTimes(1);
+    });
+
+    it("answers 204 when only some of the latest session's tasks are without an outcome", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(USER_ENDED_ID, USER_ENDED_ISO, [
+          unrecorded(TASK_A),
+          recorded(TASK_B, "PARTIAL"),
+        ]),
+      ]);
+
+      await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(204);
+    });
+
+    it("answers 204 when no session has ever ended", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie);
+
+      expect(response.status).toBe(204);
+      // Nothing to read the tasks of.
+      expect(db.txSessionTaskFindMany).not.toHaveBeenCalled();
+      expectNoWrite();
+    });
+
+    it("answers 204 for an ended session that holds no tasks at all", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [])]);
+
+      await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(204);
+    });
+
+    it("ignores a session that is still open and reports the auto-closed one behind it", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        // Open, started after the other ended, tasks without outcomes — as a
+        // running session's always are. It is not "ended", so it is not what
+        // this read is about.
+        stored(OPEN_ID, null, [unrecorded(TASK_C)], {
+          startedAt: new Date(USER_ENDED_ISO),
+        }),
+        stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [unrecorded(TASK_A)]),
+      ]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(200);
+
+      expect((response.body as AutoClosedSessionDto).id).toBe(AUTO_CLOSED_ID);
+      expect((response.body as AutoClosedSessionDto).tasks).toEqual([
+        { taskId: TASK_A, title: "Sharpen the knives" },
+      ]);
+    });
+
+    it("never reports another user's auto-closed session", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(OTHER_SESSION_ID, USER_ENDED_ISO, [unrecorded(TASK_A)], {
+          userId: OTHER_USER_ID,
+        }),
+      ]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie);
+
+      // A real, auto-closed row, later than anything of this user's: it is the
+      // `userId` in the `where` that makes it unreachable.
+      expect(response.status).toBe(204);
+      expect(response.text).not.toContain(OTHER_SESSION_ID);
+    });
+
+    it("scopes every statement of the read to the signed-in user", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(OTHER_SESSION_ID, USER_ENDED_ISO, [unrecorded(TASK_B)], {
+          userId: OTHER_USER_ID,
+        }),
+        stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [unrecorded(TASK_A)]),
+      ]);
+
+      const response = await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(200);
+
+      expect((response.body as AutoClosedSessionDto).id).toBe(AUTO_CLOSED_ID);
+      expect(txCalls).toHaveLength(2);
+      for (const call of txCalls) {
+        expectScopedToUser(call, AUTO_CLOSED_ID);
+      }
+    });
+
+    it("is its own route, never a session id", async () => {
+      const { app, cookie } = await signedInApp();
+      armSessions([
+        stored(AUTO_CLOSED_ID, AUTO_ENDED_ISO, [unrecorded(TASK_A)]),
+      ]);
+
+      await request(app)
+        .get(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .expect(200);
+
+      // No statement was handed the path segment as an id — on a session or
+      // on a child row.
+      for (const call of txCalls) {
+        expect(call.args.where?.id, call.method).toBeUndefined();
+        expect(call.args.where?.sessionId, call.method).not.toBe(
+          "last-auto-closed",
+        );
+      }
+
+      // And the `/:id` routes are still themselves: the literal segment under
+      // their methods is an id like any other, matching no session.
+      txCalls.length = 0;
+      const patched = await request(app)
+        .patch(LAST_AUTO_CLOSED_PATH)
+        .set("Cookie", cookie)
+        .send({ plannedMin: EXTENDED_MIN });
+      expect(patched.status).toBe(404);
+      expectNoWrite();
+    });
+  });
+
   describe("cross-user isolation", () => {
     /** Two users' rows; the doubles answer only what a `where` matches. */
     const SESSIONS: { row: SessionRow; userId: string }[] = [
@@ -4262,6 +4604,19 @@ describe("the sessions router", () => {
 
       // A 401 and not the 204 of "nothing running": the signed-out answer must
       // not read like an empty day.
+      expect(response.status).toBe(401);
+      expect(response.headers["content-type"]).toMatch(/application\/json/);
+      expect(response.body).toEqual({ error: "Unauthorized" });
+      expect(db.findUnique).not.toHaveBeenCalled();
+      expectNoSessionQuery();
+    });
+
+    it("refuses an unauthenticated last-auto-closed read before any service code runs", async () => {
+      const response = await request(buildApp()).get(
+        "/api/sessions/last-auto-closed",
+      );
+
+      // A 401 and not the 204 of "nothing to report".
       expect(response.status).toBe(401);
       expect(response.headers["content-type"]).toMatch(/application\/json/);
       expect(response.body).toEqual({ error: "Unauthorized" });

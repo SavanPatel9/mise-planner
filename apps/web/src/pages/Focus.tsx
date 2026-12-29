@@ -1,5 +1,6 @@
 import type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndSessionInput,
   SessionTaskDto,
   Task,
@@ -12,6 +13,7 @@ import {
   endSession,
   extendSession,
   getActiveSession,
+  getLastAutoClosedSession,
   startSession,
   switchTask,
 } from "../api/sessions";
@@ -71,6 +73,66 @@ const NOTHING_OPEN = "Nothing open to work on — add a task on Today first.";
  * session is gone, and that is all there is to say.
  */
 const ENDED_ELSEWHERE = "That session was already wrapped up somewhere else.";
+
+/**
+ * What the picker says, once, about a session the daily rollover closed
+ * because it was never ended. A notice and nothing else: there is no control
+ * on it but Dismiss.
+ */
+const AUTO_CLOSED =
+  "Your last session was closed automatically because it was left running.";
+/** Names the notice's status region apart from the picker's own. */
+const AUTO_CLOSED_LABEL = "Last session";
+
+/**
+ * Where this device remembers the one auto-closed session it has already been
+ * told about. Only the latest id is kept, so nothing accumulates.
+ */
+const AUTO_CLOSED_ACK_KEY = "mise.focus.autoClosedAck";
+
+/** Browser-locale date and time, the arrangement `DUE_FORMAT` in `TaskRow.tsx` uses. */
+const ENDED_AT_FORMAT = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+/** `""` for an unparsable instant, as `formatTimeRange` answers one. */
+function formatEndedAt(iso: string): string {
+  const instant = Date.parse(iso);
+  return Number.isNaN(instant) ? "" : ENDED_AT_FORMAT.format(new Date(instant));
+}
+
+/**
+ * The acknowledged id, or null — also when storage is unavailable (private
+ * mode, a blocked origin), which must cost nothing but the memory.
+ */
+function readAutoClosedAck(): string | null {
+  try {
+    return window.localStorage.getItem(AUTO_CLOSED_ACK_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeAutoClosedAck(sessionId: string): void {
+  try {
+    window.localStorage.setItem(AUTO_CLOSED_ACK_KEY, sessionId);
+  } catch {
+    // The caller keeps the id in memory, which covers this mount.
+  }
+}
+
+/**
+ * The picker's read of `/sessions/last-auto-closed`. `pending` until it has
+ * answered for this landing on the picker; then the session worth a notice, or
+ * null — nothing reported, already acknowledged here, or a failed read, which
+ * is silent.
+ */
+type AutoClosedState =
+  | { status: "pending" }
+  | { status: "settled"; session: AutoClosedSessionDto | null };
+
+const AUTO_CLOSED_PENDING: AutoClosedState = { status: "pending" };
 
 /**
  * The server's own ceiling on `plannedMin`, mirrored from
@@ -269,8 +331,16 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
   // finish button prominent. Nothing opens the dialog but a click.
   const [expired, setExpired] = useState(false);
   // Set by a 409 that found the session already ended, so the picker can say
-  // why it vanished.
-  const [endedElsewhere, setEndedElsewhere] = useState(false);
+  // why it vanished. The id of that session, so the auto-closed notice can
+  // take the line's place when it is about the same one.
+  const [endedElsewhere, setEndedElsewhere] = useState<string | null>(null);
+  // Pending whenever the picker is not the screen: reset on the way out of it
+  // (a start), so every landing reads afresh.
+  const [autoClosed, setAutoClosed] =
+    useState<AutoClosedState>(AUTO_CLOSED_PENDING);
+  // The acknowledged id again, for a device whose storage refuses the write:
+  // enough to keep a dismissed notice from returning within this mount.
+  const autoClosedAck = useRef<string | null>(null);
   // Where "now" is for the extend buttons' disabled state. Pre-expiry the
   // prospective totals read only `plannedMin`, so this can sit still — stale,
   // it only errs toward "not expired", which is then true. Once the bell
@@ -330,8 +400,52 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
     };
   }, []);
 
+  const onPicker = load.status === "setup";
+
+  /**
+   * Every landing on the picker asks whether the last session was closed
+   * automatically: the mount with nothing open, and the return from a session
+   * that ended. After the picker is on screen, never before — the read only
+   * ever adds a notice above it, and a failure adds nothing.
+   */
+  useEffect(() => {
+    if (!onPicker) {
+      return;
+    }
+
+    let active = true;
+
+    void getLastAutoClosedSession()
+      .catch(() => null)
+      .then((reported) => {
+        if (!active) {
+          return;
+        }
+        const acknowledged =
+          reported !== null &&
+          (reported.id === readAutoClosedAck() ||
+            reported.id === autoClosedAck.current);
+        setAutoClosed({
+          status: "settled",
+          session: acknowledged ? null : reported,
+        });
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [onPicker]);
+
   const openSession = load.status === "active" ? load.session : null;
   const starting = pending === "start";
+  const autoClosedNotice =
+    onPicker && autoClosed.status === "settled" ? autoClosed.session : null;
+
+  /** For good on this device: Dismiss, and the start of the next session. */
+  const acknowledgeAutoClosed = (sessionId: string) => {
+    autoClosedAck.current = sessionId;
+    writeAutoClosedAck(sessionId);
+  };
 
   /**
    * One place that reports upward, rather than a call beside every `setLoad`:
@@ -411,7 +525,7 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
     // last session went — this one is about the session being started.
     setMutationError(null);
     setMinutesError(null);
-    setEndedElsewhere(false);
+    setEndedElsewhere(null);
 
     if (picked.length === 0) {
       setMutationError(NO_TASKS_PICKED);
@@ -459,6 +573,13 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
           open = existing;
         }
 
+        // A new session is under way, so the notice about the last one has
+        // been seen for the last time — and the next landing on the picker
+        // reads afresh.
+        if (autoClosedNotice !== null) {
+          acknowledgeAutoClosed(autoClosedNotice.id);
+        }
+        setAutoClosed(AUTO_CLOSED_PENDING);
         setLoad({ status: "active", session: open });
       } catch (error: unknown) {
         setMutationError(mutationErrorCopy(error, START_FAILED));
@@ -470,16 +591,16 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
 
   /**
    * Lands the screen back on the picker once a session is over — ended here,
-   * or found already ended somewhere else, which `alreadyEnded` is what makes
-   * the picker say.
+   * or found already ended somewhere else, in which case `foundEndedId` is
+   * that session's id and what makes the picker say so.
    */
-  const settleOnPicker = async (alreadyEnded: boolean) => {
+  const settleOnPicker = async (foundEndedId: string | null) => {
     // The session is over either way, so the picker's tasks are read
     // again: their statuses are what the outcomes just changed. A failed
     // read is not worth keeping the dialog open for — an empty picker
     // still tells the truth that no session is running.
     const tasks = await listTasks().catch(() => []);
-    setEndedElsewhere(alreadyEnded);
+    setEndedElsewhere(foundEndedId);
     setEndOpen(false);
     // The bell belonged to the session that just ended: left standing, the
     // next session's first render would offer to finish a fresh clock.
@@ -521,7 +642,7 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
       if (probe !== null) {
         if (probe.open === null || probe.open.id !== current.id) {
           focusPickerNext.current = true;
-          await settleOnPicker(true);
+          await settleOnPicker(current.id);
           return;
         }
         setLoad({ status: "active", session: probe.open });
@@ -622,7 +743,7 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
           alreadyEnded = true;
         }
 
-        await settleOnPicker(alreadyEnded);
+        await settleOnPicker(alreadyEnded ? current.id : null);
       } catch (error: unknown) {
         // Inside the dialog, which stays open with every answer intact: the
         // next submit is the retry.
@@ -752,11 +873,69 @@ export function Focus({ session, onSessionChange, onEnd }: FocusProps) {
 
       {/* Why the session the user was running is not here any more. Announced
           on insertion, since the swap back to the picker leaves focus with
-          nothing of the running session to read. */}
-      {load.status === "setup" && endedElsewhere ? (
+          nothing of the running session to read.
+
+          Held until the auto-closed read has answered, and dropped when that
+          read names this same session: "closed automatically" is then the
+          accurate account, and saying both — or this one first — would be
+          announcing a guess. A read that reports nothing, or fails, leaves
+          this line standing. */}
+      {onPicker &&
+      endedElsewhere !== null &&
+      autoClosed.status === "settled" &&
+      autoClosed.session?.id !== endedElsewhere ? (
         <p role="alert" className={`mt-6 ${NOTICE_CLASSES}`}>
           {ENDED_ELSEWHERE}
         </p>
+      ) : null}
+
+      {/* The auto-closed notice. The status region is on the page with the
+          picker, empty, so it exists before the read lands and the text is
+          announced politely when it does; named, because the picker holds a
+          status region of its own. Dismiss sits outside it so the
+          announcement is the notice and not a button's name. */}
+      {onPicker ? (
+        <div
+          className={
+            autoClosedNotice !== null ? `mt-6 ${NOTICE_CLASSES}` : undefined
+          }
+        >
+          <div role="status" aria-label={AUTO_CLOSED_LABEL}>
+            {autoClosedNotice !== null ? (
+              <>
+                <p>{AUTO_CLOSED}</p>
+                <ul className="mt-2 list-disc pl-5">
+                  {autoClosedNotice.tasks.map((task) => (
+                    <li key={task.taskId}>{task.title}</li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-slate-600">
+                  Recorded as ending {formatEndedAt(autoClosedNotice.endedAt)}.
+                </p>
+              </>
+            ) : null}
+          </div>
+          {autoClosedNotice !== null ? (
+            <button
+              type="button"
+              onClick={() => {
+                acknowledgeAutoClosed(autoClosedNotice.id);
+                setAutoClosed({ status: "settled", session: null });
+                // The line this notice stood in for was about the same
+                // session: dismissing the one must not bring up the other.
+                if (endedElsewhere === autoClosedNotice.id) {
+                  setEndedElsewhere(null);
+                }
+                // The button is about to unmount: focus goes to the picker
+                // rather than falling to `body`.
+                pickerRef.current?.focus();
+              }}
+              className={`mt-3 ${ACTION_BUTTON_CLASSES}`}
+            >
+              Dismiss
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {load.status === "setup" ? (

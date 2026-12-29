@@ -16,6 +16,7 @@ import {
   endSession,
   extendSession,
   getActiveSession,
+  getLastAutoClosedSession,
   startSession,
   switchTask,
 } from "../services/sessions.js";
@@ -51,6 +52,22 @@ sessionsRouter.get("/active", async (req, res) => {
   // request, there is simply no session running. The web client maps the 204 to
   // `null` (see `apps/web/src/api/sessions.ts`, M4-T6), and a 404 would be
   // indistinguishable from the route being gone.
+  if (session === null) {
+    res.status(204).end();
+    return;
+  }
+
+  res.json(session);
+});
+
+// A literal path like `/active`, and declared here for the same reason: ahead
+// of every `/:id` route, so no later one can read `last-auto-closed` as an id.
+// No validator either — the authenticated user is the only input.
+sessionsRouter.get("/last-auto-closed", async (req, res) => {
+  const session = await getLastAutoClosedSession(userIdOf(req));
+
+  // 204 for "nothing to report", as above: the last session was ended by the
+  // user, or there has never been one.
   if (session === null) {
     res.status(204).end();
     return;

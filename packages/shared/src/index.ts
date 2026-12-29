@@ -16,6 +16,7 @@ export type {
 } from "./plan.js";
 export type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndedSessionDto,
   EndSessionInput,
   ExtendSessionInput,

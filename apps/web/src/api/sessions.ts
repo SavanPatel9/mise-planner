@@ -2,6 +2,7 @@
 // these functions rather than naming the paths themselves.
 import type {
   ActiveSessionDto,
+  AutoClosedSessionDto,
   EndedSessionDto,
   EndSessionInput,
   ExtendSessionInput,
@@ -20,6 +21,18 @@ import { apiFetch } from "./client";
 export async function getActiveSession(): Promise<ActiveSessionDto | null> {
   const session = await apiFetch<ActiveSessionDto | undefined>(
     "/sessions/active",
+  );
+  return session ?? null;
+}
+
+/**
+ * `GET /api/sessions/last-auto-closed` — the most recent ended session when it
+ * was closed automatically, or `null` when there is nothing to report (the
+ * server's `204`, coerced as above).
+ */
+export async function getLastAutoClosedSession(): Promise<AutoClosedSessionDto | null> {
+  const session = await apiFetch<AutoClosedSessionDto | undefined>(
+    "/sessions/last-auto-closed",
   );
   return session ?? null;
 }

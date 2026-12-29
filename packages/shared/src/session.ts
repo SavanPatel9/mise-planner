@@ -77,6 +77,24 @@ export interface EndedSessionDto {
 }
 
 /**
+ * The user's most recent ended session, as `GET /api/sessions/last-auto-closed`
+ * returns it — and only when the daily rollover closed it rather than the user
+ * (every one of its tasks is without an outcome). It is a notice and nothing
+ * more: enough to say which session it was and when it was recorded as ending,
+ * with none of the fields an edit would need.
+ *
+ * `title` is the task's value at read time, as in `SessionTaskDto`, and a task
+ * dropped since is still named.
+ */
+export interface AutoClosedSessionDto {
+  id: string;
+  plannedMin: number;
+  startedAt: string;
+  endedAt: string;
+  tasks: Array<{ taskId: string; title: string }>;
+}
+
+/**
  * Payload for `POST /api/sessions`. `plannedMin` is the length the user picked
  * (25/50/90 are the presets, any positive value is allowed); `taskIds` is the
  * tasks to work through, in the order they were chosen, and the first of them
